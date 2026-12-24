@@ -1,5 +1,7 @@
 # btop-blood
 
+[Project website](https://serjaimelannister.github.io/blood-btop/) · [Benchmarks](BENCHMARKS.md)
+
 A Blood port of [btop++](https://github.com/aristocratos/btop), with the upstream terminal layout as its visual reference. The dashboard and interaction are written in Blood; the native bridge reads counters that are not exposed by the Blood standard library. No upstream executable is needed to run it.
 
 ```sh
