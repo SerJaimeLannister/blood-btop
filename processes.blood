@@ -1,0 +1,199 @@
+namespace btop_blood
+
+priv fn detail_height(app: App, r: Rect) -> u64 {
+    if app.details && r.h >= 12 && app.selected < app.entries.len() { 8 } else { 0 }
+}
+priv fn list_top(app: App, r: Rect) -> u64 {
+    r.y + detail_height(app, r) + 2 + (if app.paused { 1 } else { 0 })
+}
+priv fn list_page(app: App, r: Rect) -> u64 { sub(r.y + r.h, list_top(app, r) + 1) }
+
+priv fn detail_panel(mut out: str, app: App, r: Rect) {
+    let color = app.color
+    let p = app.data.processes[app.entries[app.selected].index]
+    let div = r.x + std.num.max(r.w / 3, sub(r.w, 121))
+    let x = div + 1
+    let w = r.x + r.w - x - 1
+    let bottom = r.y + 8
+    let dw = div - r.x
+    let id = "${p.pid}"
+    frame(mut out, Rect { x: r.x, y: r.y, w: r.w, h: 9 }, PROC_BOX, color, app.rounded && !terminal_tty(app), false)
+    divider(mut out, Rect { x: r.x, y: r.y, w: r.w, h: 9 }, div, PROC_BOX, color)
+    if cells(id) + 4 < dw { tag(mut out, r.y, r.x + 2, id, 255, PROC_BOX, color, true, false) }
+    if cells(id) + 7 < dw && !p.program.is_empty() {
+        tag(mut out, r.y, r.x + cells(id) + 4, visual(p.program, dw - cells(id) - 6, false), 255, PROC_BOX, color, true, false)
+    }
+    let col = x
+    if w >= 40 { tag(mut out, r.y, col, "terminate", 0, PROC_BOX, color, true, false); col += 11 }
+    if w >= 30 { tag(mut out, r.y, col, "kill", 0, PROC_BOX, color, true, false); col += 6 }
+    if col + 9 < r.x + r.w - 8 { tag(mut out, r.y, col, "signals", 0, PROC_BOX, color, true, false) }
+    tag(mut out, r.y, r.x + r.w - 9, "hide ↵", 5, PROC_BOX, color, true, false)
+    put(mut out, bottom, r.x, 1, "├", fg(color, PROC_BOX), false)
+    put(mut out, bottom, r.x + r.w - 1, 1, "┤", fg(color, PROC_BOX), false)
+    if app.proc_history.get_view(p.pid) is .Some(values) {
+        graph(mut out, Rect { x: r.x + 1, y: r.y + 1, w: dw - 1, h: 7 }, values, 1000, false, false, CPU_GRAD, color, graph_symbol(app, 4))
+    }
+    put(mut out, r.y + 1, r.x + 1, dw - 1, "${decimal(p.cpu, 1)}%", "${fg(color, TITLE)}$BOLD", false)
+    out.push(NORMAL)
+    for i in 0..3 { put(mut out, r.y + 3 + i, r.x + 1, 1, ["C", "P", "U"][i], fg(color, MAIN), false) }
+    let count = std.num.min(6, std.num.max(2, w / 10))
+    let titles: [str; 6] = ["Status:", "Elapsed:", "IO/R:", "IO/W:", "Parent:", "User:"]
+    let data: [str; 6] = [p.status.clone(), p.elapsed.clone(), "—", "—", "${p.parent}", p.user.clone()]
+    let slot = w / count
+    for i in 0..count {
+        put(mut out, r.y + 1, x + i * slot, slot, center(titles[i], slot), "${fg(color, TITLE)}$BOLD", false)
+        out.push(NORMAL)
+        put(mut out, r.y + 2, x + i * slot, slot, center(data[i], slot), fg(color, MAIN), false)
+    }
+    let memw = w / 3
+    put(mut out, r.y + 4, x, memw, right("Memory: ${ratio(p.rss, app.data.mem.total)}% ", memw), "${fg(color, TITLE)}$BOLD", false)
+    out.push(NORMAL)
+    bar(mut out, r.y + 4, x + memw, memw, ratio(p.rss, app.data.mem.total), CPU_GRAD, color)
+    put(mut out, r.y + 4, x + memw * 2 + 1, w - memw * 2 - 1, units(p.rss, false), "${fg(color, TITLE)}$BOLD", false)
+    out.push(NORMAL)
+    put(mut out, r.y + 6, x + 1, w - 1, center(p.command, w - 1), fg(color, MAIN), false)
+}
+
+priv fn proc_bar(mut out: str, app: App, r: Rect, y: u64) {
+    let color = app.color
+    tag(mut out, y, r.x + 2, "${number_mark(app, 4)}proc", 0, PROC_BOX, color, true, false)
+    let sorting = "← ${SORTS[app.sort]} →"
+    let sortx = r.x + r.w - cells(sorting) - 4
+    tag(mut out, y, sortx, sorting, 0, PROC_BOX, color, true, false)
+    put(mut out, y, sortx + cells(sorting), 1, "→", "${fg(color, HOT)}$BOLD", false)
+    out.push(NORMAL)
+    let left = sortx
+    if r.w > 35 + cells(SORTS[app.sort]) {
+        left -= 6
+        tag(mut out, y, left, "tree", 3, PROC_BOX, color, app.tree, false)
+    }
+    if r.w > 45 + cells(SORTS[app.sort]) {
+        left -= 9
+        tag(mut out, y, left, "reverse", 0, PROC_BOX, color, app.reverse, false)
+    }
+    if r.w > 55 + cells(SORTS[app.sort]) {
+        left -= 10
+        tag(mut out, y, left, "per-core", 4, PROC_BOX, color, app.per_core, false)
+    }
+    let fx = r.x + 9
+    let cap = sub(left, fx + 2)
+    if cap == 0 { return }
+    let filter = if app.editing { "${app.filter}█" }
+        else if app.filter.is_empty() { "filter" } else { "f: ${app.filter}" }
+    tag(mut out, y, fx, visual(filter, cap, false), if app.editing { 255 } else { 0 }, PROC_BOX, color, false, false)
+}
+
+priv fn proc_footer(mut out: str, app: App, r: Rect) {
+    let bottom = r.y + r.h - 1
+    let color = app.color
+    let page = list_page(app, r)
+    let number = if app.selection { app.selected + 1 } else { app.offset }
+    let count = "$number/${app.entries.len()}"
+    let cx = r.x + r.w - cells(count) - 3
+    tag(mut out, bottom, cx, count, 255, PROC_BOX, color, true, true)
+    let x = r.x + 1
+    tag(mut out, bottom, x, "↑ select ↓", 9, PROC_BOX, color, true, true)
+    x += 12
+    tag(mut out, bottom, x, "info ↵", 5, PROC_BOX, color, true, true)
+    x += 8
+    if r.w > 60 && x + 11 < cx { tag(mut out, bottom, x, "terminate", 0, PROC_BOX, color, true, true); x += 11 }
+    if r.w > 55 && x + 6 < cx { tag(mut out, bottom, x, "kill", 0, PROC_BOX, color, true, true); x += 6 }
+    if x + 9 < cx { tag(mut out, bottom, x, "signals", 0, PROC_BOX, color, true, true) }
+    if app.entries.len() > page && page > 2 {
+        let sy = list_top(app, r) - 1
+        let sx = r.x + r.w - 2
+        let max = app.entries.len() - page
+        let cursor = list_top(app, r) + app.offset * (page - 2) / max
+        put(mut out, sy, sx, 1, "↑", fg(color, TITLE), false)
+        put(mut out, cursor, sx, 1, "█", fg(color, MAIN), false)
+        put(mut out, bottom - 1, sx, 1, "↓", fg(color, TITLE), false)
+    }
+}
+
+priv fn proc_panel(mut out: str, mut app: App, r: Rect) {
+    let color = app.color
+    let w = r.w
+    let details = detail_height(app, r)
+    if details > 0 {
+        detail_panel(mut out, app, r)
+        frame(mut out, Rect { x: r.x, y: r.y + 8, w, h: r.h - 8 }, PROC_BOX, color, app.rounded && !terminal_tty(app), false)
+        put(mut out, r.y + 8, r.x, 1, "├", fg(color, PROC_BOX), false)
+        put(mut out, r.y + 8, r.x + w - 1, 1, "┤", fg(color, PROC_BOX), false)
+    } else { frame(mut out, r, PROC_BOX, color, app.rounded && !terminal_tty(app), false) }
+    let y = r.y + details
+    proc_bar(mut out, app, r, y)
+    let uw: u64 = if w < 75 { 5 } else { 10 }
+    let tw: u64 = if w < 75 { 0 } else { 5 }
+    let pw: u64 = if w > 70 { 16 } else if w > 55 { 8 } else { sub(w, uw + 32) }
+    let extra: u64 = if app.proc_graphs { 0 } else { 5 }
+    let cw: u64 = if w > 55 { sub(w, pw + uw + (if tw > 0 { 4 } else { 0 }) + 33) + (if tw == 0 { 1 } else { 0 }) + extra } else { 0 }
+    let lead = w - uw - tw - 22 + extra
+    let x = r.x + 1
+    let ux = x + lead + tw + 1
+    let mx = ux + uw + 1
+    let gx = mx + 6
+    let cpux = gx + 5 - extra
+    let header = if app.tree { visual("Tree:", lead, true) }
+        else { "${right("Pid:", 8)} ${visual("Program:", pw, true)} ${if cw > 0 { visual("Command:", cw, false) } else { "" }}" }
+    put(mut out, y + 1, x, lead, header, "${fg(color, TITLE)}$BOLD", false)
+    if tw > 0 { put(mut out, y + 1, ux - tw - 3, tw + 3, "Threads:", fg(color, TITLE), false) }
+    put(mut out, y + 1, ux, uw, "User:", fg(color, TITLE), false)
+    put(mut out, y + 1, mx, 5, if app.proc_mem_bytes { " MemB" } else { " Mem%" }, fg(color, TITLE), false)
+    put(mut out, y + 1, cpux, 5, " Cpu%", fg(color, TITLE), false)
+    out.push(NORMAL)
+    if app.paused {
+        put(mut out, y + 2, x, w - 2, center("Process list paused", w - 2), bg(color, HOT), true)
+        out.push(bg(color, 0))
+    }
+    let top = list_top(app, r)
+    let page = list_page(app, r)
+    if app.selection || app.details {
+        if app.selected < app.offset { app.offset = app.selected }
+        if app.selected >= app.offset + page { app.offset = sub(app.selected + 1, page) }
+    }
+    app.offset = std.num.min(app.offset, sub(app.entries.len(), page))
+    if app.entries.is_empty() {
+        put(mut out, top, x, w - 2, if app.filter.is_empty() { "No process data" } else { "No matching processes" }, fg(color, MAIN), false)
+    }
+    for i in 0..page {
+        let index = app.offset + i
+        if index >= app.entries.len() { break }
+        let e = app.entries[index]
+        let p = app.data.processes[e.index]
+        let cpu = if app.per_core { p.cpu } else { p.cpu / std.num.max(1, app.data.cores.len()) }
+        let name = if p.program.is_empty() { process_name(p.command) } else { p.program.clone() }
+        let selected = app.selection && index == app.selected
+        let fade = if app.proc_gradient { std.num.min(46, i * 46 / std.num.max(1, page)) } else { 0 }
+        let base = if selected { TITLE } else { blend(MAIN, INACTIVE, fade) }
+        let accent = if selected || !app.proc_colors { base } else { blend(gradient(PROC_GRAD, cpu / 10), INACTIVE, fade) }
+        let memc = if selected || !app.proc_colors { base } else { blend(gradient(PROC_GRAD, ratio(p.rss, app.data.mem.total)), INACTIVE, fade) }
+        let row = top + i
+        if selected {
+            out.push(if color { bg(true, 0x6a2f2f) } else { "\x1b[7m" })
+            put(mut out, row, x, w - 3, "", "${fg(color, TITLE)}$BOLD", true)
+        }
+        if app.tree {
+            let indent = std.text.repeat("  ", std.num.min(sub(e.depth, 1), sub(lead, 12) / 2))
+            let branch = if e.depth > 0 { "$indent└─ " } else { "" }
+            let fold = if app.collapsed.contains(p.pid) { "[+] " } else { "" }
+            put(mut out, row, x, lead - 1, "$branch$fold${p.pid} $name", fg(color, accent), false)
+        } else {
+            put(mut out, row, x, 8, right("${p.pid}", 8), fg(color, base), false)
+            put(mut out, row, x + 9, pw, name, fg(color, accent), false)
+            if cw > 0 { put(mut out, row, x + 10 + pw, std.num.min(cw, sub(lead, 10 + pw)), p.command, fg(color, base), false) }
+        }
+        let user = if cells(p.user) > uw { "${visual(p.user, uw - 1, false)}+" } else { p.user.clone() }
+        if tw > 0 && p.threads > 0 { put(mut out, row, ux - tw, tw - 1, right("${p.threads}", tw - 1), fg(color, accent), false) }
+        put(mut out, row, ux, uw, user, fg(color, base), false)
+        let mem = if app.proc_mem_bytes { units(p.rss, true) } else { "${ratio(p.rss, app.data.mem.total)}%" }
+        put(mut out, row, mx, 5, right(mem, 5), fg(color, memc), false)
+        if app.proc_graphs {
+            if app.proc_history.get_view(p.pid) is .Some(values) {
+                graph(mut out, Rect { x: gx, y: row, w: 5, h: 1 }, values, 1000, false, true, PROC_GRAD, color, graph_symbol(app, 4))
+            }
+        }
+        put(mut out, row, cpux, 5, right(decimal(cpu, 1), 5), fg(color, accent), false)
+        if selected { out.push(if color { "${NORMAL}${bg(true, 0)}" } else { "\x1b[27m\x1b[22m" }) }
+    }
+    proc_footer(mut out, app, r)
+}

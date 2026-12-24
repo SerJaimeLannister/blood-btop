@@ -1,0 +1,311 @@
+namespace btop_blood
+
+priv const CPU_BOX: u64 = 0x556d59
+priv const MEM_BOX: u64 = 0x6c6c4b
+priv const NET_BOX: u64 = 0x5c588d
+priv const PROC_BOX: u64 = 0x805252
+priv const MAIN: u64 = 0xcccccc
+priv const TITLE: u64 = 0xeeeeee
+priv const HOT: u64 = 0xb54040
+priv const DIV: u64 = 0x303030
+priv const INACTIVE: u64 = 0x404040
+priv const GRAPH_TEXT: u64 = 0x606060
+priv const CPU_GRAD: [u64; 3] = [0x77ca9b, 0xcbc06c, 0xdc4c4c]
+priv const PROC_GRAD: [u64; 3] = [0x80d0a3, 0xdcd179, 0xd45454]
+priv const NET_DOWN: [u64; 3] = [0x291f75, 0x4f43a3, 0xb0a9de]
+priv const NET_UP: [u64; 3] = [0x620665, 0x7d4180, 0xdcafde]
+priv const MEM_GRAD: [[u64; 3]; 4] = [
+    [0x592b26, 0xd9626d, 0xff4769], [0x4e3f0e, 0xffd77a, 0xffb814],
+    [0x163350, 0x74e6fc, 0x26c5ff], [0x384f21, 0xb5e685, 0xdcff85]
+]
+priv const BOLD: str = "\x1b[1m"
+priv const NORMAL: str = "\x1b[22m"
+priv const CLEAR_STYLE: str = "\x1b[0m"
+
+@derive(Copy)
+priv struct Rect {
+    priv x: u64 = 1
+    priv y: u64 = 1
+    priv w: u64 = 0
+    priv h: u64 = 0
+}
+
+@derive(Copy)
+priv struct Layout {
+    priv cpu: Rect = Rect {}
+    priv mem: Rect = Rect {}
+    priv net: Rect = Rect {}
+    priv proc: Rect = Rect {}
+}
+
+priv fn has(app: App, flag: u8) -> bool { (app.boxes & flag) != 0 }
+
+priv fn min_layout(app: App) -> (u64, u64) {
+    let w: u64 = 0
+    let h: u64 = 0
+    if has(app, 2) || has(app, 4) { w += 36 }
+    if has(app, 8) { w += 44 }
+    if has(app, 2) { h += 10 }
+    if has(app, 4) { h += 6 }
+    if has(app, 8) { h = std.num.max(16, h) }
+    if has(app, 1) { w = std.num.max(60, w); h += 8 }
+    (std.num.max(w, 36), std.num.max(h, 6))
+}
+
+priv fn layout(app: App, cols: u64, rows: u64) -> Layout {
+    let c = has(app, 1)
+    let m = has(app, 2)
+    let n = has(app, 4)
+    let p = has(app, 8)
+    let ch = if !c { 0 } else if app.boxes == 1 { rows } else { std.num.max(8, (rows * 32 + 99) / 100) }
+    let body = sub(rows, ch)
+    let y = if app.cpu_bottom { 1 } else { ch + 1 }
+    let side = if (m || n) && p { (cols * 45 + 50) / 100 } else { cols }
+    let sx = if app.proc_left && p { cols - side + 1 } else { 1 }
+    let mh = if !m { 0 } else if !n { body } else {
+        std.num.min(sub(body, 6), std.num.max(10, rows * (if c { 40 } else { 72 }) / 100))
+    }
+    let nh = if n { sub(body, mh) } else { 0 }
+    let pw = if m || n { cols - side } else { cols }
+    Layout {
+        cpu: Rect { x: 1, y: if app.cpu_bottom { body + 1 } else { 1 }, w: cols, h: ch },
+        mem: Rect { x: sx, y: y + (if app.mem_below_net { nh } else { 0 }), w: side, h: mh },
+        net: Rect { x: sx, y: y + (if app.mem_below_net { 0 } else { mh }), w: side, h: nh },
+        proc: Rect { x: if app.proc_left { 1 } else { cols - pw + 1 }, y, w: pw, h: if p { body } else { 0 } }
+    }
+}
+
+priv fn visual(text: str, width: u64, pad: bool) -> str {
+    let out = ""
+    let cells: u64 = 0
+    for raw in text.chars() {
+        let c = std.text.Char(if terminal.is_term_hazard(raw) { 0xfffd } else { raw })
+        let w = std.text.char_width(c)
+        if cells + w > width { break }
+        if w == 0 && cells == 0 { continue }
+        std.text.push_char(mut out, c)
+        cells += w
+    }
+    if pad { out.push(std.text.repeat(" ", width - cells)) }
+    out
+}
+
+priv fn cells(text: str) -> u64 { std.text.str_width(text) }
+priv fn right(text: str, w: u64) -> str {
+    let t = visual(text, w, false)
+    "${std.text.repeat(" ", sub(w, cells(t)))}$t"
+}
+priv fn center(text: str, w: u64) -> str {
+    let t = visual(text, w, false)
+    let pad = sub(w, cells(t))
+    "${std.text.repeat(" ", pad / 2)}$t${std.text.repeat(" ", pad - pad / 2)}"
+}
+
+priv fn fg(color: bool, rgb: u64) -> str {
+    if !color { return "" }
+    "\x1b[38;2;${rgb / 65536};${rgb / 256 % 256};${rgb % 256}m"
+}
+priv fn bg(color: bool, rgb: u64) -> str {
+    if !color { return "" }
+    "\x1b[48;2;${rgb / 65536};${rgb / 256 % 256};${rgb % 256}m"
+}
+priv fn goto_cell(mut out: str, y: u64, x: u64) { out.push("\x1b[${y};${x}H") }
+
+priv fn put(mut out: str, y: u64, x: u64, width: u64, text: str, style: str, pad: bool) {
+    if width == 0 { return }
+    goto_cell(mut out, y, x)
+    out.push(style)
+    out.push(visual(text, width, pad))
+}
+
+priv fn frame(mut out: str, r: Rect, shade: u64, color: bool, rounded: bool, clear: bool) {
+    if r.w < 2 || r.h < 2 { return }
+    let style = fg(color, shade)
+    let rule = std.text.repeat("─", r.w - 2)
+    let top = if rounded { "╭$rule╮" } else { "┌$rule┐" }
+    let bottom = if rounded { "╰$rule╯" } else { "└$rule┘" }
+    let fill = "│${std.text.repeat(" ", r.w - 2)}│"
+    put(mut out, r.y, r.x, r.w, top, style, false)
+    put(mut out, r.y + r.h - 1, r.x, r.w, bottom, style, false)
+    for i in 1..r.h - 1 {
+        if clear { put(mut out, r.y + i, r.x, r.w, fill, style, false) }
+        else {
+            put(mut out, r.y + i, r.x, 1, "│", style, false)
+            put(mut out, r.y + i, r.x + r.w - 1, 1, "│", style, false)
+        }
+    }
+}
+
+// Upstream draws captions into notches in the border, without padding.
+priv fn tag(mut out: str, y: u64, x: u64, text: str, hot: u64, shade: u64, color: bool, bold: bool, bottom: bool) {
+    goto_cell(mut out, y, x)
+    out.push(fg(color, shade))
+    out.push(if bottom { "┘" } else { "┐" })
+    if bold { out.push(BOLD) }
+    let i: u64 = 0
+    out.push(fg(color, TITLE))
+    for ch in text.chars() {
+        if i == hot { out.push(fg(color, HOT)) }
+        std.text.push_char(mut out, std.text.Char(if terminal.is_term_hazard(ch) { 0xfffd } else { ch }))
+        if i == hot { out.push(fg(color, TITLE)) }
+        i += 1
+    }
+    if bold { out.push(NORMAL) }
+    out.push(fg(color, shade))
+    out.push(if bottom { "└" } else { "┌" })
+}
+
+priv fn divider(mut out: str, r: Rect, x: u64, shade: u64, color: bool) {
+    put(mut out, r.y, x, 1, "┬", fg(color, shade), false)
+    for y in r.y + 1..r.y + r.h - 1 { put(mut out, y, x, 1, "│", fg(color, DIV), false) }
+    put(mut out, r.y + r.h - 1, x, 1, "┴", fg(color, shade), false)
+}
+
+priv fn units(n: u64, short: bool) -> str {
+    let units: [str; 6] = ["Byte", "KiB", "MiB", "GiB", "TiB", "PiB"]
+    let abbrev: [str; 6] = ["B", "K", "M", "G", "T", "P"]
+    let scale: u64 = 1
+    let i: u64 = 0
+    while n / scale >= 1024 && i < 5 { scale *= 1024; i += 1 }
+    if short {
+        let amount = (n.to_f64() * 10.0 / scale.to_f64() + 0.5).to_u64()
+        if i == 0 || amount >= 100 { return "${(amount + 5) / 10}${abbrev[i]}" }
+        return "${decimal(amount, 1)}${abbrev[i]}"
+    }
+    if i == 0 { return "$n Byte" }
+    let precision: u64 = if n / scale < 10 { 100 } else if n / scale < 100 { 10 } else { 1 }
+    let magnitude = (n.to_f64() * precision.to_f64() / scale.to_f64() + 0.5).to_u64()
+    let number = if precision == 1 { "$magnitude" } else { decimal(magnitude, if precision == 10 { 1 } else { 2 }) }
+    "$number ${units[i]}"
+}
+
+priv fn pct(n: Option<u64>) -> str { match n { .Some(v) => "$v%", .None => " 0%" } }
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn uptime(secs: u64) -> str {
+    let day = secs / 86400
+    "${if day > 0 { "${day}d " } else { "" }}${two(secs / 3600 % 24)}:${two(secs / 60 % 60)}"
+}
+
+priv fn blend(a: u64, b: u64, t: u64) -> u64 {
+    ((a / 65536 * (50 - t) + b / 65536 * t) / 50) * 65536 +
+    ((a / 256 % 256 * (50 - t) + b / 256 % 256 * t) / 50) * 256 +
+    (a % 256 * (50 - t) + b % 256 * t) / 50
+}
+priv fn gradient(values: [u64; 3], level: u64) -> u64 {
+    if level < 50 { blend(values[0], values[1], level) } else { blend(values[1], values[2], std.num.min(50, level - 50)) }
+}
+
+priv fn bar(mut out: str, y: u64, x: u64, w: u64, percent: u64, p: [u64; 3], color: bool) {
+    if w == 0 { return }
+    goto_cell(mut out, y, x)
+    let filled = (std.num.min(100, percent) * w + 50) / 100
+    for i in 0..filled { out.push(fg(color, gradient(p, i * 100 / w))); out.push("■") }
+    out.push(fg(color, INACTIVE))
+    out.push(std.text.repeat(if color { "■" } else { "·" }, w - filled))
+}
+
+priv const LEFT_UP: [u32; 5] = [0, 64, 68, 70, 71]
+priv const RIGHT_UP: [u32; 5] = [0, 128, 160, 176, 184]
+priv const LEFT_DOWN: [u32; 5] = [0, 1, 3, 7, 71]
+priv const RIGHT_DOWN: [u32; 5] = [0, 8, 24, 56, 184]
+
+priv fn braille(a: u64, b: u64, inverted: bool) -> u32 {
+    let bits = if inverted { LEFT_DOWN[a] | RIGHT_DOWN[b] } else { LEFT_UP[a] | RIGHT_UP[b] }
+    if bits == 0 { 32 } else { 0x2800 + bits }
+}
+
+priv fn graph_level(value: u64, scale: u64, h: u64) -> u64 {
+    if scale == 0 || value == 0 { 0 }
+    else { std.num.min(h * 4, std.num.max(1, (value.to_f64() * (h * 4).to_f64() / scale.to_f64() + 0.5).to_u64())) }
+}
+
+priv const BLOCK_UP: [u32; 25] = [
+    32, 0x2597, 0x2597, 0x2590, 0x2590,
+    0x2596, 0x2584, 0x2584, 0x259f, 0x259f,
+    0x2596, 0x2584, 0x2584, 0x259f, 0x259f,
+    0x258c, 0x2599, 0x2599, 0x2588, 0x2588,
+    0x258c, 0x2599, 0x2599, 0x2588, 0x2588
+]
+priv const BLOCK_DOWN: [u32; 25] = [
+    32, 0x259d, 0x259d, 0x2590, 0x2590,
+    0x2598, 0x2580, 0x2580, 0x259c, 0x259c,
+    0x2598, 0x2580, 0x2580, 0x259c, 0x259c,
+    0x258c, 0x259b, 0x259b, 0x2588, 0x2588,
+    0x258c, 0x259b, 0x259b, 0x2588, 0x2588
+]
+
+priv fn graph_cell(a: u64, b: u64, inverted: bool, mode: u8) -> u32 {
+    if mode == 2 { if inverted { BLOCK_DOWN[a * 5 + b] } else { BLOCK_UP[a * 5 + b] } }
+    else if mode == 3 { [32u32, 0x2591, 0x2592, 0x2588, 0x2588][b] }
+    else { braille(a, b, inverted) }
+}
+
+// Two samples form one Braille cell and each cell is four dots high.
+priv fn graph(mut out: str, r: Rect, values: Vec<u64>, scale: u64, inverted: bool, trail: bool, grad: [u64; 3], color: bool, mode: u8) {
+    if r.w == 0 || r.h == 0 { return }
+    let samples = if mode == 3 { 1 } else { 2 }
+    let shown = std.num.min(values.len(), r.w * samples)
+    let before = r.w * samples - shown
+    let start = values.len() - shown
+    let heights: Vec<u64> = []
+    for i in start..values.len() { heights.push(graph_level(values[i], scale, r.h)) }
+    for y in 0..r.h {
+        let row = if inverted { y } else { r.h - 1 - y }
+        goto_cell(mut out, r.y + y, r.x)
+        out.push(fg(color, gradient(grad, (row * 100 + 25) / r.h)))
+        for x in 0..r.w {
+            let idx = x * samples
+            let end = idx + samples - 1
+            let a = if idx < before { 0 } else { std.num.min(4, sub(heights[idx - before], row * 4)) }
+            let b = if end < before { 0 } else { std.num.min(4, sub(heights[end - before], row * 4)) }
+            if a == 0 && b == 0 && trail {
+                out.push(fg(color, INACTIVE))
+                std.text.push_char(mut out, std.text.Char(graph_cell(1, 1, false, mode)))
+                out.push(fg(color, gradient(grad, (row * 100 + 25) / r.h)))
+            } else { std.text.push_char(mut out, std.text.Char(graph_cell(a, b, inverted, mode))) }
+        }
+    }
+}
+
+priv fn peak(values: Vec<u64>, floor: u64) -> u64 {
+    let result = floor
+    for v in values { result = std.num.max(v, result) }
+    result
+}
+
+priv fn render(mut app: App, cols: u64, rows: u64) -> str {
+    let out = "${CLEAR_STYLE}${bg(app.color, 0)}${fg(app.color, MAIN)}\x1b[2J"
+    if cols == 0 || rows == 0 { return out }
+    let (mw, mh) = min_layout(app)
+    if cols < mw || rows < mh {
+        let center_y = std.num.max(1, rows / 2 - std.num.min(rows / 2, 2))
+        put(mut out, center_y, 1, cols, center("Terminal size too small:", cols), fg(app.color, HOT), false)
+        if center_y + 1 <= rows { put(mut out, center_y + 1, 1, cols, center("Width = $cols Height = $rows", cols), fg(app.color, MAIN), false) }
+        if center_y + 2 <= rows { put(mut out, center_y + 2, 1, cols, center("Needed: Width = $mw Height = $mh", cols), fg(app.color, TITLE), false) }
+        return recolor(out, app)
+    }
+    if app.boxes == 0 {
+        let y = std.num.max(1, sub(rows / 2, 10))
+        let x = std.num.max(1, sub(cols / 2, 10))
+        if cols >= 52 && rows >= 15 && app.menu == 0 { banner(mut out, y, cols, app.color) }
+        let top = if rows >= 15 { y + 6 } else { 1 }
+        put(mut out, top, x, cols - x, "No boxes shown!", "${fg(app.color, TITLE)}$BOLD", false)
+        out.push(NORMAL)
+        let labels: [str; 6] = ["1 │ Show CPU box", "2 │ Show MEM box", "3 │ Show NET box",
+            "4 │ Show PROC box", "m │ Show menu", "q │ Quit"]
+        for i in 0..labels.len() {
+            if top + 2 + i <= rows { put(mut out, top + 2 + i, x, cols - x, labels[i], fg(app.color, MAIN), false) }
+        }
+    }
+    let panel = layout(app, cols, rows)
+    if panel.cpu.h > 0 { cpu_panel(mut out, app, panel.cpu) }
+    if panel.mem.h > 0 { mem_panel(mut out, app, panel.mem) }
+    if panel.net.h > 0 { net_panel(mut out, app, panel.net) }
+    if panel.proc.h > 0 { proc_panel(mut out, mut app, panel.proc) }
+    if app.menu != 0 {
+        if app.color { out = "\x1b[2m${out.replace(CLEAR_STYLE, "${CLEAR_STYLE}\x1b[2m").replace(BOLD, "\x1b[2m").replace(NORMAL, "\x1b[2m")}\x1b[22m" }
+        menu_draw(mut out, app, cols, rows)
+    }
+    out.push(CLEAR_STYLE)
+    recolor(out, app)
+}

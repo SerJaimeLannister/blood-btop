@@ -1,0 +1,325 @@
+namespace btop_blood
+
+// The banner and button glyphs are from upstream btop (Aristocratos, Apache 2.0).
+priv const BANNER: [str; 6] = [
+    "██████╗ ████████╗ ██████╗ ██████╗",
+    "██╔══██╗╚══██╔══╝██╔═══██╗██╔══██╗   ██╗    ██╗",
+    "██████╔╝   ██║   ██║   ██║██████╔╝ ██████╗██████╗",
+    "██╔══██╗   ██║   ██║   ██║██╔═══╝  ╚═██╔═╝╚═██╔═╝",
+    "██████╔╝   ██║   ╚██████╔╝██║        ╚═╝    ╚═╝",
+    "╚═════╝    ╚═╝    ╚═════╝ ╚═╝"
+]
+priv const BANNER_COLOR: [u64; 6] = [0xe62525, 0xcd2121, 0xb31d1d, 0x9a1919, 0x801414, 0]
+priv const BUTTON: [[str; 3]; 3] = [
+    ["┌─┐┌─┐┌┬┐┬┌─┐┌┐┌┌─┐", "│ │├─┘ │ ││ ││││└─┐", "└─┘┴   ┴ ┴└─┘┘└┘└─┘"],
+    ["┬ ┬┌─┐┬  ┌─┐", "├─┤├┤ │  ├─┘", "┴ ┴└─┘┴─┘┴  "],
+    ["┌─┐ ┬ ┬ ┬┌┬┐", "│─┼┐│ │ │ │ ", "└─┘└└─┘ ┴ ┴ "]
+]
+priv const BUTTON_SEL: [[str; 3]; 3] = [
+    ["╔═╗╔═╗╔╦╗╦╔═╗╔╗╔╔═╗", "║ ║╠═╝ ║ ║║ ║║║║╚═╗", "╚═╝╩   ╩ ╩╚═╝╝╚╝╚═╝"],
+    ["╦ ╦╔═╗╦  ╔═╗", "╠═╣╠╣ ║  ╠═╝", "╩ ╩╚═╝╩═╝╩  "],
+    ["╔═╗ ╦ ╦ ╦╔╦╗ ", "║═╬╗║ ║ ║ ║  ", "╚═╝╚╚═╝ ╩ ╩  "]
+]
+priv const HELP_ROWS: [(str, str); 35] = [
+    ("Mouse 1", "Clicks buttons and selects in process list."),
+    ("Mouse scroll", "Scrolls any scrollable list/text under cursor."),
+    ("Esc, m", "Toggles main menu."),
+    ("p", "Cycle view presets forwards."),
+    ("shift + p", "Cycle view presets backwards."),
+    ("1", "Toggle CPU box."), ("2", "Toggle MEM box."), ("3", "Toggle NET box."), ("4", "Toggle PROC box."),
+    ("d", "Toggle disks view in MEM box."),
+    ("F2, o", "Shows options."), ("F1, ?, h", "Shows this window."),
+    ("q, ctrl + c", "Quits program."), ("+, -", "Add/Subtract 100ms to/from update timer."),
+    ("Up, Down", "Select in process list."),
+    ("Enter", "Show detailed information for selected process."),
+    ("Spacebar", "Expand/collapse the selected process in tree view."),
+    ("Pg Up, Pg Down", "Jump 1 page in process list."),
+    ("Home, End", "Jump to first or last page in process list."),
+    ("Left, Right", "Select previous/next sorting column."),
+    ("b, n", "Select previous/next network device."),
+    ("i", "Toggle disks I/O mode with big graphs."),
+    ("z", "Toggle totals reset for current network device."),
+    ("a", "Toggle auto scaling for the network graphs."),
+    ("y", "Sync the upload and download graph scales."),
+    ("f, /", "Input a filter for the process list."),
+    ("Delete", "Clear the process filter."),
+    ("e", "Toggle tree mode in process list."),
+    ("E", "Collapse/expand all processes in tree view."),
+    ("r", "Reverse sorting order in process list."),
+    ("c", "Toggle per-core CPU usage in process list."),
+    ("u", "Pause or resume the process list."),
+    ("%", "Toggle the process memory display mode."),
+    ("tab", "Switch category while in options."),
+    ("Esc", "Close the active menu.")
+]
+priv const TABS: [str; 5] = ["general", "cpu", "mem", "net", "proc"]
+
+priv fn yes(value: bool) -> str { if value { "True" } else { "False" } }
+priv fn graph_label(mode: u8) -> str { ["default", "braille", "block", "tty"][mode.to_u64()].clone() }
+
+priv fn choices(tab: u64) -> Vec<str> {
+    match tab {
+        0 => ["Color theme", "Theme background", "Truecolor", "Force tty", "Vim keys", "Presets", "Shown boxes",
+              "Update ms", "Rounded corners", "Graph symbol", "Clock format", "Base 10 sizes"]
+        1 => ["Cpu graph upper", "Cpu graph lower", "Cpu invert lower", "Cpu single graph", "Cpu bottom", "Show uptime",
+              "Check temp", "Show cpu freq", "Show battery"]
+        2 => ["Mem below net", "Graph symbol mem", "Mem graphs", "Show disks", "Show io stat", "Io mode", "Io graph combined", "Show swap", "Swap disk"]
+        3 => ["Graph symbol net", "Net download", "Net upload", "Net auto", "Net sync", "Net iface"]
+        _ => ["Proc sorting", "Proc reversed", "Proc tree", "Proc colors", "Proc gradient", "Proc per core", "Proc mem bytes",
+              "Proc cpu graphs", "Proc left"]
+    }
+}
+
+priv fn option_value(app: App, tab: u64, i: u64) -> str {
+    match tab {
+        0 => match i {
+            0 => app.theme_name.clone(), 1 => yes(app.background), 2 => yes(app.truecolor), 3 => yes(app.tty),
+            4 | 11 => "False", 5 => "cpu mem net proc",
+            6 => "${if has(app, 1) { "cpu " } else { "" }}${if has(app, 2) { "mem " } else { "" }}${if has(app, 4) { "net " } else { "" }}${if has(app, 8) { "proc" } else { "" }}".trim(),
+            7 => "${app.interval}", 8 => yes(app.rounded), 9 => graph_label(app.symbols[0]), _ => app.clock_format.clone()
+        }
+        1 => match i {
+            0 | 1 => "Auto", 2 => yes(app.cpu_invert), 3 => yes(app.cpu_single), 4 => yes(app.cpu_bottom),
+            5 => yes(app.show_uptime), 6 => yes(app.show_temp), 7 => "Unavailable", _ => yes(app.show_battery)
+        }
+        2 => match i {
+            0 => yes(app.mem_below_net), 1 => graph_label(app.symbols[2]), 2 => yes(app.mem_graphs), 3 => yes(app.show_disks),
+            4 => yes(app.io_stat), 5 => yes(app.io_mode), 6 => yes(app.io_combined), _ => "True"
+        }
+        3 => match i {
+            0 => graph_label(app.symbols[3]), 1 | 2 => "100", 3 => yes(app.net_auto), 4 => yes(app.net_sync), _ => app.iface.clone()
+        }
+        _ => match i {
+            0 => SORTS[app.sort].clone(), 1 => yes(app.reverse), 2 => yes(app.tree), 3 => yes(app.proc_colors),
+            4 => yes(app.proc_gradient), 5 => yes(app.per_core), 6 => yes(app.proc_mem_bytes), 7 => yes(app.proc_graphs), _ => yes(app.proc_left)
+        }
+    }
+}
+
+priv fn option_change(mut app: App, forward: bool) needs { std.sys.Fs } {
+    let i = app.menu_choice
+    match app.menu_tab {
+        0 => match i {
+            0 => {
+                let n = app.themes.len()
+                if n > 0 {
+                    let index = (app.theme_index + (if forward { 1 } else { n - 1 })) % n
+                    let (name, _) = app.themes[index]
+                    let selected = name.clone()
+                    activate_theme(mut app, selected)
+                }
+            }
+            1 => { app.background = !app.background }
+            2 => { app.truecolor = !app.truecolor }
+            3 => { app.tty = !app.tty }
+            7 => { app.interval = if forward { std.num.min(86400000, app.interval + 100) } else { std.num.max(100, sub(app.interval, 100)) } }
+            8 => { app.rounded = !app.rounded }
+            9 => { app.symbols[0] = (std.num.max(1u8, app.symbols[0]) + (if forward { 0 } else { 1 })) % 3 + 1 }
+            _ => {}
+        }
+        1 => match i {
+            2 => { app.cpu_invert = !app.cpu_invert }
+            3 => { app.cpu_single = !app.cpu_single }
+            4 => { app.cpu_bottom = !app.cpu_bottom }
+            5 => { app.show_uptime = !app.show_uptime }
+            6 => { app.show_temp = !app.show_temp }
+            8 => { app.show_battery = !app.show_battery }
+            _ => {}
+        }
+        2 => match i {
+            0 => { app.mem_below_net = !app.mem_below_net }
+            1 => { app.symbols[2] = (app.symbols[2] + (if forward { 1 } else { 3 })) % 4 }
+            2 => { app.mem_graphs = !app.mem_graphs }
+            3 => { app.show_disks = !app.show_disks }
+            4 => { app.io_stat = !app.io_stat }
+            5 => { app.io_mode = !app.io_mode }
+            6 => { app.io_combined = !app.io_combined }
+            _ => {}
+        }
+        3 => match i {
+            0 => { app.symbols[3] = (app.symbols[3] + (if forward { 1 } else { 3 })) % 4 }
+            3 => { app.net_auto = !app.net_auto }
+            4 => { app.net_sync = !app.net_sync }
+            5 => { cycle_network(mut app, forward) }
+            _ => {}
+        }
+        _ => {
+            let pid = selected_pid(app)
+            match i {
+                0 => { app.sort = (app.sort + (if forward { 1 } else { SORTS.len() - 1 })) % SORTS.len() }
+                1 => { app.reverse = !app.reverse }
+                2 => { app.tree = !app.tree }
+                3 => { app.proc_colors = !app.proc_colors }
+                4 => { app.proc_gradient = !app.proc_gradient }
+                5 => { app.per_core = !app.per_core }
+                6 => { app.proc_mem_bytes = !app.proc_mem_bytes }
+                7 => { app.proc_graphs = !app.proc_graphs }
+                8 => { app.proc_left = !app.proc_left }
+                _ => {}
+            }
+            rebuild(mut app, pid)
+        }
+    }
+}
+
+priv fn banner(mut out: str, y: u64, cols: u64, color: bool) {
+    let x = (cols - 50) / 2
+    for i in 0..BANNER.len() {
+        goto_cell(mut out, y + i, x)
+        for c in BANNER[i].chars() {
+            if c == 32 { out.push("\x1b[1C") }
+            else {
+                out.push(fg(color, if c == 0x2588 { BANNER_COLOR[i] } else { (120 - i * 12) * 0x010101 }))
+                std.text.push_char(mut out, std.text.Char(c))
+            }
+        }
+    }
+    put(mut out, y + 5, x + 44, 6, "v0.1.0", "${fg(color, TITLE)}\x1b[1;3m", false)
+    out.push("\x1b[22;23m")
+}
+
+priv fn help_size(rows: u64) -> u64 { std.num.max(1, sub(rows, 9)) }
+
+priv fn signal_label(n: u64) -> str {
+    let linux: [str; 32] = ["", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS",
+        "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM",
+        "SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG",
+        "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS"]
+    let mac: [str; 32] = ["", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGEMT",
+        "SIGFPE", "SIGKILL", "SIGBUS", "SIGSEGV", "SIGSYS", "SIGPIPE", "SIGALRM", "SIGTERM",
+        "SIGURG", "SIGSTOP", "SIGTSTP", "SIGCONT", "SIGCHLD", "SIGTTIN", "SIGTTOU", "SIGIO",
+        "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGINFO", "SIGUSR1", "SIGUSR2"]
+    if n >= linux.len() { return "signal" }
+    if std.os.target() is .MacOs { mac[n].clone() } else { linux[n].clone() }
+}
+
+priv fn process_dialog(mut out: str, app: App, cols: u64, rows: u64) {
+    let color = app.color
+    if app.menu == 4 && rows >= 19 && cols >= 78 {
+        let r = Rect { x: cols / 2 - 38, y: rows / 2 - 9, w: 78, h: 19 }
+        frame(mut out, r, HOT, color, app.rounded && !terminal_tty(app), true)
+        tag(mut out, r.y, r.x + 2, "signals", 255, HOT, color, true, false)
+        let target = "Send signal to PID ${app.modal_pid} (${visual(app.modal_name, 30, false)})"
+        put(mut out, r.y + 2, r.x + 1, 76, center(target, 76), "${fg(color, TITLE)}$BOLD", false)
+        out.push(NORMAL)
+        let number = if app.modal_signal == 0 { "" } else { "${app.modal_signal}" }
+        put(mut out, r.y + 4, r.x + 29, 31, "Enter signal number: $number█", fg(color, MAIN), false)
+        for i in 0..30 {
+            let n = i + (if i < 15 { 1 } else { 2 })
+            let active = n == app.modal_signal
+            if active { out.push(bg(color, 0x6a2f2f)) }
+            put(mut out, r.y + 6 + i / 5, r.x + 2 + i % 5 * 15, 15,
+                "${visual("$n", 3, true)}(${signal_label(n)})", fg(color, if active { TITLE } else { MAIN }), true)
+            if active { out.push(bg(color, 0)) }
+        }
+        put(mut out, r.y + 13, r.x + 3, 72, center("↑ ↓ ← → | To choose signal.", 72), fg(color, MAIN), false)
+        put(mut out, r.y + 14, r.x + 3, 72, center("0-9 | Enter manually.", 72), fg(color, MAIN), false)
+        put(mut out, r.y + 15, r.x + 3, 72, center("Esc | Close   Enter | Preview", 72), fg(color, MAIN), false)
+        return
+    }
+    let w = std.num.min(50, cols - 2)
+    let r = Rect { x: (cols - w) / 2, y: (rows - 9) / 2 + 1, w, h: 9 }
+    frame(mut out, r, HOT, color, app.rounded && !terminal_tty(app), true)
+    let label = if app.menu == 5 { signal_label(app.modal_signal) }
+        else if app.menu == 7 { "nice" } else { "error" }
+    tag(mut out, r.y, r.x + 2, label, 255, HOT, color, true, false)
+    let line = if app.menu == 5 { "Send signal: ${app.modal_signal} (${signal_label(app.modal_signal)})" }
+        else if app.menu == 7 { "Set nice value for PID ${app.modal_pid}" } else { "No signal sent" }
+    let target = if app.menu == 5 { "To PID: ${app.modal_pid} (${visual(app.modal_name, 16, false)})" } else { "Process controls are read-only" }
+    put(mut out, r.y + 2, r.x + 1, w - 2, center(line, w - 2), "${fg(color, TITLE)}$BOLD", false)
+    out.push(NORMAL)
+    put(mut out, r.y + 3, r.x + 1, w - 2, center(target, w - 2), fg(color, MAIN), false)
+    if app.menu == 5 {
+        let x = r.x + w / 2 - 14
+        frame(mut out, Rect { x, y: r.y + 5, w: 13, h: 3 }, if app.menu_choice == 0 { HOT } else { DIV }, color, app.rounded, false)
+        frame(mut out, Rect { x: x + 15, y: r.y + 5, w: 13, h: 3 }, if app.menu_choice == 1 { HOT } else { DIV }, color, app.rounded, false)
+        put(mut out, r.y + 6, x + 1, 11, center("Yes", 11), fg(color, MAIN), false)
+        put(mut out, r.y + 6, x + 16, 11, center("No", 11), fg(color, MAIN), false)
+    } else {
+        let x = r.x + w / 2 - 6
+        frame(mut out, Rect { x, y: r.y + 5, w: 12, h: 3 }, HOT, color, app.rounded, false)
+        put(mut out, r.y + 6, x + 1, 10, center("Ok", 10), fg(color, TITLE), false)
+    }
+}
+
+priv fn menu_draw(mut out: str, app: App, cols: u64, rows: u64) {
+    let color = app.color
+    if rows < 16 || cols < 52 {
+        put(mut out, std.num.max(1, rows / 2), 1, cols, center("Menu needs a larger terminal", cols), fg(color, TITLE), false)
+        return
+    }
+    if app.menu >= 4 { process_dialog(mut out, app, cols, rows); return }
+    let by = if app.menu == 1 { std.num.max(1, sub(rows / 2, 10)) } else { 1 }
+    banner(mut out, by, cols, color)
+    if app.menu == 1 {
+        let faded: [u64; 3] = [0xcccccc, 0xaaaaaa, 0x808080]
+        for i in 0..3 {
+            for j in 0..3 {
+                let label = if i == app.menu_choice { BUTTON_SEL[i][j].clone() } else { BUTTON[i][j].clone() }
+                let x = cols / 2 - (if i == 0 { 9 } else { 6 })
+                put(mut out, by + 7 + i * 3 + j, x, cells(label), label, fg(color, if i == app.menu_choice { BANNER_COLOR[j * 2] } else { faded[j] }), false)
+            }
+        }
+        return
+    }
+    let w = std.num.min(78, cols - 2)
+    let h = if app.menu == 2 { std.num.min(rows - 6, HELP_ROWS.len() + 3) } else { rows - 8 }
+    let r = Rect { x: (cols - w) / 2, y: 7, w, h }
+    let bottom = r.y + h - 1
+    frame(mut out, r, HOT, color, app.rounded && !terminal_tty(app), true)
+    if app.menu == 2 {
+        tag(mut out, r.y, r.x + 2, "help", 255, HOT, color, true, false)
+        put(mut out, r.y + 1, r.x + 1, w - 2, "${center("Key:", 20)}Description:", "${fg(color, TITLE)}$BOLD", false)
+        out.push(NORMAL)
+        let page = h - 3
+        let pages = (HELP_ROWS.len() + page - 1) / page
+        let current = app.menu_choice % pages
+        for i in 0..page {
+            let index = current * page + i
+            if index >= HELP_ROWS.len() { break }
+            let item = HELP_ROWS[index]
+            put(mut out, r.y + 2 + i, r.x + 1, 20, center(item.0, 20), "${fg(color, HOT)}$BOLD", false)
+            out.push(NORMAL)
+            put(mut out, r.y + 2 + i, r.x + 21, w - 22, item.1, fg(color, MAIN), false)
+        }
+        if pages > 1 { tag(mut out, bottom, r.x + 2, "↑ page ${current + 1}/$pages ↓", 0, HOT, color, true, true) }
+    } else {
+        tag(mut out, r.y, r.x + 2, "tab→", 3, HOT, color, true, false)
+        let slot = (w - 2) / 5
+        for i in 0..5 {
+            let tab = TABS[i]
+            let text = if i == app.menu_tab { "[$tab]" } else { "${i + 1}$tab" }
+            put(mut out, r.y + 1, r.x + 1 + i * slot, slot, center(text, slot), "${fg(color, if i == app.menu_tab { HOT } else { TITLE })}$BOLD", false)
+        }
+        out.push(NORMAL)
+        let split = r.x + (w * 39 / 100)
+        put(mut out, r.y + 2, r.x, w, "├${std.text.repeat("─", w - 2)}┤", fg(color, DIV), false)
+        divider(mut out, Rect { x: r.x, y: r.y + 2, w, h: h - 2 }, split, DIV, color)
+        let options = choices(app.menu_tab)
+        let page = std.num.max(1, (h - 4) / 2)
+        let first = app.menu_choice / page * page
+        let lw = split - r.x - 1
+        for i in 0..page {
+            let index = first + i
+            if index >= options.len() { break }
+            let y = r.y + 3 + i * 2
+            let current = index == app.menu_choice
+            if current { out.push(bg(color, 0x6a2f2f)) }
+            put(mut out, y, r.x + 1, lw, center(options[index], lw), "${fg(color, TITLE)}$BOLD", true)
+            out.push(NORMAL)
+            put(mut out, y + 1, r.x + 1, lw, center(option_value(app, app.menu_tab, index), lw), fg(color, MAIN), true)
+            if current {
+                put(mut out, y + 1, r.x + 2, 1, "←", fg(color, TITLE), false)
+                put(mut out, y + 1, split - 2, 1, "→", fg(color, TITLE), false)
+                out.push(bg(color, 0))
+            }
+        }
+        let desc = if app.menu_tab == 0 && app.menu_choice == 0 { "Set color theme." }
+            else { "${choices(app.menu_tab)[app.menu_choice]}." }
+        put(mut out, r.y + 3, split + 2, r.x + w - split - 3, desc, "${fg(color, TITLE)}$BOLD", false)
+        out.push(NORMAL)
+        if options.len() > page {
+            tag(mut out, bottom, r.x + 2, "↑ page ${first / page + 1}/${(options.len() + page - 1) / page} ↓", 0, HOT, color, true, true)
+        }
+    }
+}

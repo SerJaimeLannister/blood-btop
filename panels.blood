@@ -1,0 +1,284 @@
+namespace btop_blood
+
+priv fn cpu_panel(mut out: str, app: App, r: Rect) {
+    let color = app.color
+    let edge = if app.cpu_bottom { r.y + r.h - 1 } else { r.y }
+    frame(mut out, r, CPU_BOX, color, app.rounded && !terminal_tty(app), false)
+    tag(mut out, edge, r.x + 2, "${number_mark(app, 1)}cpu", 0, CPU_BOX, color, true, app.cpu_bottom)
+    tag(mut out, edge, r.x + 10, "menu", 0, CPU_BOX, color, true, app.cpu_bottom)
+    let preset = if app.preset == 0 { "*" } else { "${app.preset - 1}" }
+    tag(mut out, edge, r.x + 16, "preset $preset", 0, CPU_BOX, color, true, app.cpu_bottom)
+    let update = "- ${app.interval}ms +"
+    let ux = r.x + r.w - cells(update) - 4
+    tag(mut out, edge, ux, update, 0, CPU_BOX, color, true, app.cpu_bottom)
+    put(mut out, edge, ux + cells(update), 1, "+", "${fg(color, HOT)}$BOLD", false)
+    out.push(NORMAL)
+    let cx = r.x + 1 + sub(r.w, cells(app.clock) + 2) / 2
+    if !app.clock.is_empty() && cx > r.x + 25 { tag(mut out, edge, cx, app.clock, 255, CPU_BOX, color, true, app.cpu_bottom) }
+    if app.show_battery && !app.battery.is_empty() && ux > cx + cells(app.clock) + cells(app.battery) + 5 {
+        let b = app.battery
+        let words = fields(b, 0)
+        let meter = r.w >= 100 && words.len() >= 2
+        let first = "${words[0]} ${words[1]}"
+        let rest = if words.len() > 2 { words[2].clone() } else { "" }
+        let bx = ux - cells(b) - (if meter { 12 } else { 1 }) - 2
+        tag(mut out, edge, bx, if meter { "$first            $rest" } else { b.clone() }, 3, CPU_BOX, color, true, app.cpu_bottom)
+        if meter {
+            let n = words[1]
+            let value = uint(n[0..n.len() - 1])
+            bar(mut out, edge, bx + cells(first) + 2, 10, value, CPU_GRAD, color)
+        }
+    }
+
+    let n = app.data.cores.len()
+    let columns = std.num.max(1, (n + 1 + r.h - 6) / (r.h - 5))
+    let limit = r.w - r.w / 3
+    let temp_layout = app.show_temp && app.data.temp > 0
+    let large = if temp_layout { 33 } else { 21 }
+    let medium = if temp_layout { 21 } else { 15 }
+    let small = if temp_layout { 14 } else { 8 }
+    let mode: u64 = if columns * large < limit { 2 } else if columns * medium < limit { 1 } else { 0 }
+    let cols = std.num.min(columns, std.num.max(1, limit / small))
+    let bw = if mode == 2 { std.num.max(29, large * cols - cols + 1) }
+        else if mode == 1 { medium * cols - cols + 1 } else { small * cols + 1 }
+    let core_rows = (n + cols - 1) / cols
+    let bh = std.num.min(r.h - 2, core_rows + 4)
+    let box = Rect { x: r.x + r.w - bw - 1, y: r.y + (r.h - 1) / 2 - (bh + 1) / 2 + 1, w: bw, h: bh }
+    let gh = if app.cpu_single { r.h - 2 } else { (r.h - 1) / 2 }
+    let gw = box.x - r.x - 1
+    let mode_cpu = graph_symbol(app, 1)
+    graph(mut out, Rect { x: r.x + 1, y: r.y + 1, w: gw, h: gh }, app.cpu_history, 100, false, false, CPU_GRAD, color, mode_cpu)
+    graph(mut out, Rect { x: r.x + 1, y: r.y + 1 + gh, w: gw, h: r.h - 2 - gh }, app.cpu_history, 100, app.cpu_invert, false, CPU_GRAD, color, mode_cpu)
+    if app.show_uptime { put(mut out, r.y + r.h - 2, r.x + 1, gw, " up ${uptime(app.data.uptime)}", fg(color, GRAPH_TEXT), false) }
+    frame(mut out, box, DIV, color, app.rounded && !terminal_tty(app), false)
+    tag(mut out, box.y, box.x + 2, visual(app.cpu_name, sub(bw, 5), false), 255, DIV, color, true, false)
+    let cy = box.y + 1
+    put(mut out, cy, box.x + 1, 3, "CPU", "${fg(color, MAIN)}$BOLD", false)
+    out.push(NORMAL)
+    let temp_space = if temp_layout && bw > 25 { 12 } else { 0 }
+    bar(mut out, cy, box.x + 5, sub(bw, 11 + temp_space), app.data.cpu_use ?? 0, CPU_GRAD, color)
+    put(mut out, cy, box.x + bw - 6 - temp_space, 5, right(pct(app.data.cpu_use), 5), fg(color, gradient(CPU_GRAD, app.data.cpu_use ?? 0)), false)
+    if temp_space > 0 && app.data.temp > 0 {
+        let t: [u64; 3] = [0x4897d4, 0x5474e8, 0xff40b6]
+        graph(mut out, Rect { x: box.x + bw - 12, y: cy, w: 5, h: 1 }, app.temp_history, 95, false, true, t, color, mode_cpu)
+        put(mut out, cy, box.x + bw - 6, 5, right("${app.data.temp}°C", 5), fg(color, gradient(t, app.data.temp)), false)
+    }
+    let slot = (bw - 2) / cols
+    let lines = std.num.min(core_rows, bh - 3)
+    for i in 0..std.num.min(n, lines * cols) {
+        let core = app.data.cores[i]
+        let x = box.x + 1 + (i / lines) * slot
+        let y = box.y + 2 + i % lines
+        let label = if slot >= 18 { 4 } else { 3 }
+        put(mut out, y, x, label, "C${core.id}", fg(color, MAIN), false)
+        if slot > label + 5 && app.core_history.get_view(core.id) is .Some(values) {
+            graph(mut out, Rect { x: x + label, y, w: slot - label - 5, h: 1 }, values, 100, false, true, CPU_GRAD, color, mode_cpu)
+        }
+        put(mut out, y, x + slot - 5, 4, right(pct(core.use), 4), fg(color, gradient(CPU_GRAD, core.use ?? 0)), false)
+        if i / lines + 1 < cols { put(mut out, y, x + slot - 1, 1, "│", fg(color, DIV), false) }
+    }
+    if !app.data.load.is_empty() {
+        let ly = box.y + bh - 2
+        let lw = if lines + 2 >= bh - 2 && n % cols != 0 { slot } else { bw - 2 }
+        let load = if lw >= 28 { "Load AVG:    ${app.data.load}" }
+            else if lw >= 19 { "LAV: ${app.data.load.replace("  ", " ")}" }
+            else { "L  ${visual(app.data.load, sub(lw, 3), false)}" }
+        put(mut out, ly, box.x + bw - 1 - lw, lw, right(load, lw), fg(color, MAIN), false)
+    }
+}
+
+priv fn disk_name(path: str) -> str {
+    if path == "/" || path == "/System/Volumes/Data" { return "root" }
+    let parts = path.split("/")
+    if parts.is_empty() { path.clone() } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn disk_line(mut out: str, r: Rect, y: u64, x: u64, name: str, total: u64, used: u64, device: str, app: App, graph_rows: u64) -> u64 {
+    let color = app.color
+    let w = r.x + r.w - 1 - x
+    let big = w >= 25
+    let mode = graph_symbol(app, 2)
+    let size = units(total, !big)
+    let run = "├${std.text.repeat("─", w - 1)}┤"
+    put(mut out, y, x, w + 1, run, fg(color, MEM_BOX), false)
+    put(mut out, y, x + 2, sub(w, cells(size) + 4), name, "${fg(color, TITLE)}$BOLD", false)
+    put(mut out, y, x + w - cells(size) - 1, cells(size), size.replace(" ", "─"), fg(color, TITLE), false)
+    out.push(NORMAL)
+    let row = y + 1
+    let disk = app.disk_history.get_view(device)
+    if app.io_stat && disk.is_some() && row < r.y + r.h - 1 {
+        let io = if big { " IO% " } else { " IO " }
+        put(mut out, row, x + 1, cells(io), io, fg(color, MAIN), false)
+        if disk is .Some(trend) {
+            graph(mut out, Rect { x: x + 1 + cells(io), y: row, w: sub(w, cells(io) + 3), h: 1 },
+                trend.activity, 100, false, true, MEM_GRAD[1], color, mode)
+            if big && !app.io_mode && !trend.combined.is_empty() {
+                let speed = trend.combined[trend.combined.len() - 1]
+                if speed > 0 { put(mut out, y, x + w / 2 - 2, 6, "▲${units(speed, true)}", fg(color, MAIN), false) }
+            }
+        }
+        row += 1
+    }
+    if app.io_mode {
+        if disk is .Some(trend) {
+            let remaining = std.num.min(graph_rows, sub(r.y + r.h - 1, row))
+            if remaining == 0 { return row }
+            let scale = 104857600u64
+            if app.io_combined {
+                graph(mut out, Rect { x: x + 1, y: row, w: w - 1, h: remaining }, trend.combined, scale, false, false, CPU_GRAD, color, mode)
+                let v = if trend.combined.is_empty() { 0 } else { trend.combined[trend.combined.len() - 1] }
+                put(mut out, row, x + 1, w - 1, if v == 0 { "RW" } else { "↕${units(v, true)}" }, fg(color, MAIN), false)
+            } else {
+                let high = (remaining + 1) / 2
+                let low = remaining - high
+                graph(mut out, Rect { x: x + 1, y: row, w: w - 1, h: high }, trend.read, scale, false, false, MEM_GRAD[3], color, mode)
+                graph(mut out, Rect { x: x + 1, y: row + high, w: w - 1, h: low }, trend.write, scale, true, false, MEM_GRAD[0], color, mode)
+                let read = if trend.read.is_empty() { 0 } else { trend.read[trend.read.len() - 1] }
+                let write = if trend.write.is_empty() { 0 } else { trend.write[trend.write.len() - 1] }
+                put(mut out, row, x + 1, w - 1, if read == 0 { "R" } else { "▲${units(read, true)}" }, fg(color, MAIN), false)
+                if low > 0 { put(mut out, row + remaining - 1, x + 1, w - 1, if write == 0 { "W" } else { "▼${units(write, true)}" }, fg(color, MAIN), false) }
+            }
+            return row + remaining
+        }
+        return row
+    }
+    if row < r.y + r.h - 1 {
+        let percent = ratio(used, total)
+        let label = if big { " Used:${right("$percent%", 4)} " } else { "U " }
+        let amount = units(used, !big)
+        put(mut out, row, x + 1, cells(label), label, fg(color, MAIN), false)
+        bar(mut out, row, x + 1 + cells(label), sub(w, cells(label) + cells(amount) + 3), percent, MEM_GRAD[0], color)
+        put(mut out, row, x + w - cells(amount) - 1, cells(amount), amount, fg(color, MAIN), false)
+        row += 1
+    }
+    row
+}
+
+priv fn mem_panel(mut out: str, app: App, r: Rect) {
+    let color = app.color
+    frame(mut out, r, MEM_BOX, color, app.rounded && !terminal_tty(app), false)
+    tag(mut out, r.y, r.x + 2, "${number_mark(app, 2)}mem", 0, MEM_BOX, color, true, false)
+    let half = (r.w - 2) / 2
+    let mem_width = if app.show_disks { half + half % 2 } else { r.w - 1 }
+    let split = r.x + mem_width
+    if app.show_disks {
+        divider(mut out, r, split, MEM_BOX, color)
+        tag(mut out, r.y, split + 2, "disks", 0, MEM_BOX, color, true, false)
+        tag(mut out, r.y, r.x + r.w - 6, "io", 0, MEM_BOX, color, app.io_mode, false)
+    } else { tag(mut out, r.y, r.x + r.w - 9, "disks", 0, MEM_BOX, color, false, false) }
+    let m = app.data.mem
+    let total = units(m.total, false)
+    put(mut out, r.y + 1, r.x + 2, sub(mem_width, 2), "Total:", "${fg(color, TITLE)}$BOLD", false)
+    if mem_width > cells(total) + 8 {
+        put(mut out, r.y + 1, split - cells(total) - 1, cells(total), total, fg(color, TITLE), false)
+    }
+    out.push(NORMAL)
+    let amounts = [m.used, sub(m.total, m.used), m.cached, m.free]
+    let names: [str; 4] = ["Used:", "Available:", "Cached:", "Free:"]
+    let abbreviated: [str; 4] = ["U", "A", "C", "F"]
+    let big = r.h >= 12
+    let g_height = std.num.max(1, (r.h - 7) / 4)
+    let y = r.y + 2
+    for i in 0..4 {
+        if y >= r.y + r.h - 1 { break }
+        let value = units(amounts[i], false)
+        let percent = ratio(amounts[i], m.total)
+        if big {
+            let line = "├${std.text.repeat("─", mem_width - 1)}${if app.show_disks { "┤" } else { "┤" }}"
+            put(mut out, y, r.x, mem_width + 1, line, fg(color, MEM_BOX), false)
+            put(mut out, y, r.x + 2, sub(mem_width, 2), names[i], fg(color, MAIN), false)
+            put(mut out, y, split - cells(value) - 1, cells(value), value.replace(" ", "─"), fg(color, MAIN), false)
+            y += 1
+        } else {
+            let label = if mem_width >= 26 { names[i] } else { abbreviated[i] }
+            put(mut out, y, r.x + 2, cells(label), label, fg(color, MAIN), false)
+        }
+        if y >= r.y + r.h - 1 { break }
+        let label = if big { "$percent%" } else { value.clone() }
+        let gw = if big && g_height > 1 { mem_width - 2 }
+            else { sub(mem_width, cells(label) + (if big { 4 } else if mem_width >= 26 { 12 } else { 5 })) }
+        let gx = if big { r.x + 1 } else { split - cells(label) - gw }
+        let gh = std.num.min(r.y + r.h - 1 - y, if big && app.mem_graphs { g_height } else { 1 })
+        if app.mem_graphs {
+            graph(mut out, Rect { x: gx, y, w: gw, h: gh }, app.mem_history[i], 100, false, false, MEM_GRAD[i], color, graph_symbol(app, 2))
+        } else { bar(mut out, y, gx, gw, percent, MEM_GRAD[i], color) }
+        put(mut out, y, split - cells(label) - (if big { 1 } else { 0 }), cells(label), label, fg(color, MAIN), false)
+        y += gh
+    }
+    if y < r.y + r.h - 1 {
+        put(mut out, y, r.x, mem_width + 1, "├${std.text.repeat("─", mem_width - 1)}┤", fg(color, MEM_BOX), false)
+    }
+    if app.show_disks {
+        let dy = r.y + 1
+        let count = std.num.max(1, std.num.min(app.disk_history.len(), (r.h - 2) / 4))
+        let graph_rows = std.num.max(2, (r.h - 2) / count - 2)
+        for i in 0..app.data.disks.len() {
+            if dy >= r.y + r.h - 1 { break }
+            let d = app.data.disks[i]
+            if app.io_mode && !app.disk_history.contains(d.device) { continue }
+            dy = disk_line(mut out, r, dy, split, disk_name(d.path), d.total, sub(d.total, d.available), d.device, app, graph_rows)
+            if i == 0 && !app.io_mode && m.swap > 0 && dy < r.y + r.h - 1 {
+                dy = disk_line(mut out, r, dy, split, "swap", m.swap, m.swap_used, "", app, 0)
+            }
+        }
+        if app.io_mode && dy == r.y + 1 { put(mut out, dy, split + 1, r.x + r.w - split - 2, " I/O unavailable", fg(color, INACTIVE), false) }
+    }
+}
+
+priv fn bits(n: u64) -> str {
+    if n < 128 { "${n * 8} bitps" } else { "${units(n * 8, true)}bps" }
+}
+priv fn net_value(mut out: str, box: Rect, y: u64, arrow: str, label: str, value: str, color: bool) {
+    put(mut out, y, box.x + 1, box.w - 2, "$arrow $label", fg(color, MAIN), false)
+    if !value.is_empty() && cells(value) + cells(label) + 3 <= box.w - 2 {
+        put(mut out, y, box.x + box.w - cells(value) - 1, cells(value), value, fg(color, MAIN), false)
+    }
+}
+
+priv fn net_panel(mut out: str, app: App, r: Rect) {
+    let color = app.color
+    frame(mut out, r, NET_BOX, color, app.rounded && !terminal_tty(app), false)
+    tag(mut out, r.y, r.x + 2, "${number_mark(app, 3)}net", 0, NET_BOX, color, true, false)
+    let iface = visual(app.iface, std.num.min(10, r.w - 26), false)
+    let chooser = "←b $iface n→"
+    let x = r.x + r.w - cells(chooser) - 3
+    tag(mut out, r.y, x, chooser, 1, NET_BOX, color, true, false)
+    tag(mut out, r.y, x - 6, "zero", 0, NET_BOX, color, app.net_zero, false)
+    tag(mut out, r.y, x - 12, "auto", 0, NET_BOX, color, app.net_auto, false)
+    if x > r.x + 26 { tag(mut out, r.y, x - 18, "sync", 0, NET_BOX, color, app.net_sync, false) }
+    let ni = net_index(app.data.nets, app.iface)
+    if ni == app.data.nets.len() { return }
+    let n = app.data.nets[ni]
+    if !n.address.is_empty() && x > r.x + 29 + cells(n.address) {
+        tag(mut out, r.y, r.x + 8, n.address, 255, NET_BOX, color, true, false)
+    }
+    let h = (r.h - 1) / 2
+    let bw = if r.w > 45 { 27 } else { 19 }
+    let bh = if r.h > 10 { 9 } else { r.h - 2 }
+    let box = Rect { x: r.x + r.w - bw - 1, y: r.y + (r.h - 2) / 2 - bh / 2 + 1, w: bw, h: bh }
+    let w = box.x - r.x - 1
+    let down = if app.net_auto { peak(app.down_history, 10240) } else { 13107200 }
+    let up = if app.net_auto { peak(app.up_history, 10240) } else { 13107200 }
+    let dscale = if app.net_sync { std.num.max(down, up) } else { down }
+    let uscale = if app.net_sync { std.num.max(down, up) } else { up }
+    graph(mut out, Rect { x: r.x + 1, y: r.y + 1, w, h }, app.down_history, dscale, false, false, NET_DOWN, color, graph_symbol(app, 3))
+    graph(mut out, Rect { x: r.x + 1, y: r.y + h + 1, w, h: r.h - 2 - h }, app.up_history, uscale, true, false, NET_UP, color, graph_symbol(app, 3))
+    put(mut out, r.y + 1, r.x + 1, w, units(dscale, true), fg(color, GRAPH_TEXT), false)
+    put(mut out, r.y + r.h - 2, r.x + 1, w, units(uscale, true), fg(color, GRAPH_TEXT), false)
+    frame(mut out, box, DIV, color, app.rounded && !terminal_tty(app), true)
+    tag(mut out, box.y, box.x + 2, "download", 255, DIV, color, true, false)
+    tag(mut out, box.y + bh - 1, box.x + 2, "upload", 255, DIV, color, true, true)
+    let dh = (bh - 2) / 2
+    let detail = bh >= 7
+    let briefly = bh < 6
+    let d = n.down ?? 0
+    let u = n.up ?? 0
+    net_value(mut out, box, box.y + 1, "▼", "${units(d, false)}/s", if briefly { "" } else { "(${bits(d)})" }, color)
+    net_value(mut out, box, box.y + 1 + dh, "▲", "${units(u, false)}/s", if briefly { "" } else { "(${bits(u)})" }, color)
+    if detail {
+        net_value(mut out, box, box.y + 2, "▼", "Top:", "(${bits(peak(app.down_history, 0))})", color)
+        net_value(mut out, box, box.y + 3, "▼", "Total:", units(sub(n.rx, app.rx_offset), false), color)
+        net_value(mut out, box, box.y + 2 + dh, "▲", "Top:", "(${bits(peak(app.up_history, 0))})", color)
+        net_value(mut out, box, box.y + 3 + dh, "▲", "Total:", units(sub(n.tx, app.tx_offset), false), color)
+    }
+}

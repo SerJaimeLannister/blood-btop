@@ -1,0 +1,35 @@
+namespace btop_blood
+
+priv fn usage(used: u64, total: u64) -> str {
+    if total == 0 { "n/a" } else { "${units(used, false)} / ${units(total, false)} (${ratio(used, total)}%)" }
+}
+
+priv fn summary(app: App, os: str) -> str {
+    let m = app.data.mem
+    let cpu = if app.data.cpu_use.is_none() { "n/a" } else { pct(app.data.cpu_use) }
+    let out = "btop-blood ($os)\nCPU: $cpu\nUptime: ${uptime(app.data.uptime)}\nMemory: ${usage(m.used, m.total)}\n"
+    if !app.data.cores.is_empty() {
+        out.push("Cores:")
+        for c in app.data.cores { out.push(" C${c.id} ${pct(c.use)}") }
+        out.push("\n")
+    }
+    if m.swap > 0 { out.push("Swap: ${usage(m.swap_used, m.swap)}\n") }
+    if app.data.disks.is_empty() { out.push("Disk: n/a\n") }
+    for d in app.data.disks {
+        out.push("Disk ${visual(d.path, 160, false)}: ${units(d.available, false)} free / ${units(d.total, false)}\n")
+    }
+    let ni = net_index(app.data.nets, app.iface)
+    if ni == app.data.nets.len() { out.push("Network: n/a\n") }
+    else {
+        let n = app.data.nets[ni]
+        out.push("Network ${visual(n.name, 80, false)}: RX ${units(n.down ?? 0, false)}/s, TX ${units(n.up ?? 0, false)}/s\n")
+    }
+    out.push("Processes (${app.entries.len()} matches):\nPID     CPU%   RSS        USER         COMMAND\n")
+    for i in 0..std.num.min(app.entries.len(), 10) {
+        let e = app.entries[i]
+        let p = app.data.processes[e.index]
+        let line = "${visual("${p.pid}", 8, true)}${visual(decimal(p.cpu, 1), 7, true)}${visual(units(p.rss, false), 11, true)}${visual(p.user, 13, true)}${p.command}"
+        out.push("${visual(line, 160, false)}\n")
+    }
+    out
+}

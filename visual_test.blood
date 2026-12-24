@@ -1,0 +1,51 @@
+namespace btop_blood
+
+test "upstream default dashboard geometry at 80, 100, and 120 columns" {
+    let a = App {}
+    let (w, h) = min_layout(a)
+    assert w == 80 && h == 24
+    let small = layout(a, 80, 24)
+    assert small.cpu.h == 8
+    assert small.mem.w == 36 && small.mem.y == 9 && small.mem.h == 10
+    assert small.net.y == 19 && small.net.h == 6
+    assert small.proc.x == 37 && small.proc.h == 16
+    let normal = layout(a, 100, 24)
+    assert normal.mem.w == 45 && normal.proc.x == 46
+    let large = layout(a, 120, 36)
+    assert large.cpu.h == 12
+    assert large.mem.h == 14 && large.net.y == 27
+    assert large.proc.x == 55 && large.proc.h == 24
+}
+
+test "layout settings move boxes without changing their outer dimensions" {
+    let app = App { cpu_bottom: true, mem_below_net: true, proc_left: true }
+    let l = layout(app, 120, 36)
+    assert l.cpu.y == 25
+    assert l.proc.x == 1 && l.proc.y == 1
+    assert l.net.x == 67 && l.net.y == 1
+    assert l.mem.x == 67 && l.mem.y == 11
+}
+
+test "graph pairs use upstream Braille dot orientation" {
+    assert braille(0, 1, false) == 0x2880
+    assert braille(1, 0, false) == 0x2840
+    assert braille(3, 3, true) == 0x283f
+    assert braille(4, 4, false) == 0x28ff
+    assert braille(0, 0, true) == 32
+    assert graph_cell(0, 1, false, 2) == 0x2597
+    assert graph_cell(0, 1, true, 2) == 0x259d
+    assert graph_cell(0, 2, false, 3) == 0x2592
+}
+
+test "no box combination creates out-of-screen panel geometry" {
+    for mask in 1u8..16u8 {
+        let app = App { boxes: mask }
+        let (w, h) = min_layout(app)
+        let l = layout(app, w, h)
+        for r in [l.cpu, l.mem, l.net, l.proc] {
+            if r.h == 0 { continue }
+            assert r.x + r.w - 1 <= w
+            assert r.y + r.h - 1 <= h
+        }
+    }
+}

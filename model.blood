@@ -1,0 +1,280 @@
+namespace btop_blood
+
+priv const SORTS: [str; 8] = ["cpu lazy", "pid", "name", "command", "threads", "user", "memory", "cpu direct"]
+priv const HISTORY: u64 = 240
+
+@derive(Copy)
+priv struct Entry {
+    priv index: u64
+    priv depth: u64 = 0
+}
+
+priv struct DiskTrend {
+    priv read: Vec<u64> = []
+    priv write: Vec<u64> = []
+    priv activity: Vec<u64> = []
+    priv combined: Vec<u64> = []
+}
+
+priv struct App {
+    priv data: Sample = Sample {}
+    priv cpu_history: Vec<u64> = []
+    priv temp_history: Vec<u64> = []
+    priv core_history: Map<u64, Vec<u64>> = Map.new()
+    priv mem_history: [Vec<u64>; 4] = [[], [], [], []]
+    priv proc_history: Map<u64, Vec<u64>> = Map.new()
+    priv disk_history: Map<str, DiskTrend> = Map.new()
+    priv down_history: Vec<u64> = []
+    priv up_history: Vec<u64> = []
+    priv iface: str = ""
+    priv cpu_name: str = ""
+    priv battery: str = ""
+    priv clock: str = ""
+    priv clock_format: str = "%X"
+    priv interval: u64 = 2000
+    priv cpu_bottom: bool = false
+    priv cpu_single: bool = false
+    priv cpu_invert: bool = true
+    priv show_uptime: bool = true
+    priv show_battery: bool = true
+    priv show_temp: bool = true
+    priv mem_below_net: bool = false
+    priv proc_left: bool = false
+    priv show_disks: bool = true
+    priv io_mode: bool = false
+    priv io_combined: bool = false
+    priv io_stat: bool = true
+    priv mem_graphs: bool = true
+    priv net_auto: bool = true
+    priv net_sync: bool = true
+    priv rounded: bool = true
+    priv tty: bool = false
+    priv background: bool = true
+    priv truecolor: bool = true
+    priv theme_name: str = "Default"
+    priv theme: Map<u64, u64> = Map.new()
+    priv themes: Vec<(str, str)> = []
+    priv theme_index: u64 = 0
+    priv symbols: [u8; 5] = [1, 0, 0, 0, 0]
+    priv preset: u64 = 0
+    priv net_zero: bool = false
+    priv rx_offset: u64 = 0
+    priv tx_offset: u64 = 0
+    priv per_core: bool = false
+    priv proc_mem_bytes: bool = true
+    priv proc_colors: bool = true
+    priv proc_gradient: bool = true
+    priv proc_graphs: bool = true
+    priv sort: u64 = 0
+    priv reverse: bool = false
+    priv tree: bool = false
+    priv collapsed: Set<u64> = Set.new()
+    priv paused: bool = false
+    priv filter: str = ""
+    priv editing: bool = false
+    priv original_filter: str = ""
+    priv menu: u8 = 0
+    priv menu_choice: u64 = 0
+    priv menu_tab: u64 = 0
+    priv menu_back: bool = false
+    priv modal_pid: u64 = 0
+    priv modal_name: str = ""
+    priv modal_signal: u64 = 0
+    priv details: bool = false
+    priv boxes: u8 = 15
+    priv color: bool = true
+    priv selected: u64 = 0
+    priv selection: bool = false
+    priv offset: u64 = 0
+    priv entries: Vec<Entry> = []
+}
+
+priv fn count_order(a: u64, b: u64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn proc_order(a: Proc, b: Proc, sort: u64, reverse: bool) -> std.Ordering {
+    let order = match sort {
+        0 | 7 => count_order(b.cpu, a.cpu)
+        1 => count_order(a.pid, b.pid)
+        2 => std.text.cmp(a.program, b.program)
+        3 => std.text.cmp(a.command, b.command)
+        4 => count_order(b.threads, a.threads)
+        6 => count_order(b.rss, a.rss)
+        _ => std.text.cmp(a.user, b.user)
+    }
+    match order {
+        .Equal => count_order(a.pid, b.pid)
+        .Less => if reverse { .Greater } else { .Less }
+        .Greater => if reverse { .Less } else { .Greater }
+    }
+}
+
+priv fn branch(index: u64, depth: u64, procs: Vec<Proc>, head: Map<u64, u64>,
+    sibling: Vec<u64>, collapsed: Set<u64>, show: bool, mut seen: Set<u64>, mut result: Vec<Entry>) {
+    if !seen.insert(index) { return }
+    if show { result.push(Entry { index, depth }) }
+    let pid = procs[index].pid
+    let visible = show && !collapsed.contains(pid)
+    let child = head.lookup(pid) ?? procs.len()
+    // The stack depth is bounded even for pathological /proc snapshots.
+    if depth == 128 { return }
+    while child < procs.len() {
+        branch(child, depth + 1, procs, head, sibling, collapsed, visible, mut seen, mut result)
+        child = sibling[child]
+    }
+}
+
+priv fn process_view(procs: Vec<Proc>, filter: str, sort: u64, reverse: bool, tree: bool, collapsed: Set<u64>) -> Vec<Entry> {
+    let order: Vec<u64> = []
+    let query = std.text.ascii_lower_str(filter)
+    for i in 0..procs.len() {
+        let p = procs[i]
+        if query.is_empty() || std.text.ascii_lower_str(p.command).contains(query) ||
+            std.text.ascii_lower_str(p.user).contains(query) || "${p.pid}".contains(query) {
+            order.push(i)
+        }
+    }
+    order.sort_by(|a, b| proc_order(procs[a], procs[b], sort, reverse))
+    let result: Vec<Entry> = []
+    if !tree {
+        for index in order { result.push(Entry { index }) }
+        return result
+    }
+    let present = Set.new<u64>()
+    let head = Map.new<u64, u64>()
+    let sibling: Vec<u64> = []
+    for _ in 0..procs.len() { sibling.push(procs.len()) }
+    let i = order.len()
+    while i > 0 {
+        i -= 1
+        let index = order[i]
+        let p = procs[index]
+        let _ = present.insert(p.pid)
+        sibling[index] = head.lookup(p.parent) ?? procs.len()
+        head.insert(p.parent, index)
+    }
+    let seen = Set.new<u64>()
+    for index in order {
+        if !present.contains(procs[index].parent) {
+            branch(index, 0, procs, head, sibling, collapsed, true, mut seen, mut result)
+        }
+    }
+    // Also preserve entries with cyclic or excessively deep parent chains.
+    for index in order { branch(index, 0, procs, head, sibling, collapsed, true, mut seen, mut result) }
+    result
+}
+
+priv fn selected_pid(app: App) -> u64 {
+    if app.selected >= app.entries.len() { 0 }
+    else { app.data.processes[app.entries[app.selected].index].pid }
+}
+
+priv fn rebuild(mut app: App, pid: u64) {
+    app.entries = process_view(app.data.processes, app.filter, app.sort, app.reverse, app.tree, app.collapsed)
+    app.selected = std.num.min(app.selected, sub(app.entries.len(), 1))
+    if pid != 0 {
+        for i in 0..app.entries.len() {
+            if app.data.processes[app.entries[i].index].pid == pid { app.selected = i; return }
+        }
+        app.details = false
+    }
+}
+
+priv fn history(mut list: Vec<u64>, value: u64) {
+    if list.len() == HISTORY { list = list.slice(1, list.len()) }
+    list.push(value)
+}
+
+priv fn net_index(nets: Vec<Net>, name: str) -> u64 {
+    for i in 0..nets.len() { if nets[i].name == name { return i } }
+    nets.len()
+}
+
+priv fn choose_interface(nets: Vec<Net>) -> str {
+    if nets.is_empty() { return "" }
+    let best = 0u64
+    for i in 1..nets.len() {
+        let a = nets[i]
+        let b = nets[best]
+        let a_loop = a.name == "lo" || a.name == "lo0"
+        let b_loop = b.name == "lo" || b.name == "lo0"
+        if !a_loop && (b_loop || a.rx + a.tx > b.rx + b.tx) { best = i }
+    }
+    nets[best].name.clone()
+}
+
+priv fn cycle_network(mut app: App, forward: bool) {
+    let n = app.data.nets.len()
+    if n < 2 { return }
+    let current = net_index(app.data.nets, app.iface)
+    let step = if forward { 1 } else { n - 1 }
+    app.iface = app.data.nets[(current + step) % n].name.clone()
+    app.down_history.clear()
+    app.up_history.clear()
+    app.net_zero = false
+    app.rx_offset = 0
+    app.tx_offset = 0
+}
+
+priv fn refresh(mut app: App, now: u64) needs { Mach, std.sys.Process, std.sys.Fs } {
+    let pid = selected_pid(app)
+    let next = sample(now, app.data, !app.paused)
+    if app.paused { next.processes = move app.data.processes }
+    if net_index(next.nets, app.iface) == next.nets.len() {
+        app.iface = choose_interface(next.nets)
+        app.down_history.clear()
+        app.up_history.clear()
+        app.net_zero = false
+        app.rx_offset = 0
+        app.tx_offset = 0
+    }
+    let ni = net_index(next.nets, app.iface)
+    if ni < next.nets.len() {
+        if next.nets[ni].down is .Some(value) { history(mut app.down_history, value) } else { app.down_history.clear() }
+        if next.nets[ni].up is .Some(value) { history(mut app.up_history, value) } else { app.up_history.clear() }
+    }
+    if next.cpu_use is .Some(value) { history(mut app.cpu_history, value) } else { app.cpu_history.clear() }
+    if next.temp > 0 { history(mut app.temp_history, next.temp) }
+    let cores = Map.new<u64, Vec<u64>>()
+    for c in next.cores {
+        let values = app.core_history.remove(c.id) ?? []
+        history(mut values, c.use ?? 0)
+        cores.insert(c.id, move values)
+    }
+    app.core_history = move cores
+    let m = next.mem
+    let amounts = [m.used, sub(m.total, m.used), m.cached, m.free]
+    for i in 0..4 { history(mut app.mem_history[i], ratio(amounts[i], m.total)) }
+    let io = Map.new<str, DiskTrend>()
+    let elapsed = sub(next.time, app.data.time)
+    for d in next.disks {
+        if next.disk_io.lookup(d.device) is .Some(now) {
+            let trend = app.disk_history.remove(d.device) ?? DiskTrend {}
+            if app.data.disk_io.lookup(d.device) is .Some(old) {
+                let read = rate(now.read, old.read, elapsed) ?? 0
+                let written = rate(now.write, old.write, elapsed) ?? 0
+                let activity = if std.os.target() is .Linux { ratio(sub(now.millis, old.millis), elapsed / 1000000) }
+                    else { ratio(read + written, 1048576) }
+                history(mut trend.read, read)
+                history(mut trend.write, written)
+                history(mut trend.activity, activity)
+                history(mut trend.combined, read + written)
+            }
+            io.insert(d.device.clone(), move trend)
+        }
+    }
+    app.disk_history = move io
+    if !app.paused {
+        let usage = Map.new<u64, Vec<u64>>()
+        for p in next.processes {
+            let recent = app.proc_history.remove(p.pid) ?? []
+            if recent.len() >= 20 { recent = recent.slice(1, recent.len()) }
+            recent.push(p.cpu)
+            usage.insert(p.pid, move recent)
+        }
+        app.proc_history = move usage
+    }
+    app.data = move next
+    if !app.paused { rebuild(mut app, if app.selection || app.details { pid } else { 0 }) }
+}

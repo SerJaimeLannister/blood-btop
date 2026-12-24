@@ -1,0 +1,206 @@
+namespace btop_blood
+
+priv const THEME_KEYS: [(str, u64); 13] = [
+    ("main_bg", 0), ("main_fg", MAIN), ("title", TITLE), ("hi_fg", HOT), ("selected_bg", 0x6a2f2f),
+    ("inactive_fg", INACTIVE), ("graph_text", GRAPH_TEXT), ("cpu_box", CPU_BOX), ("mem_box", MEM_BOX),
+    ("net_box", NET_BOX), ("proc_box", PROC_BOX), ("div_line", DIV), ("proc_misc", 0x0de756)
+]
+priv const GRADIENTS: [(str, [u64; 3]); 9] = [
+    ("cpu", CPU_GRAD), ("process", PROC_GRAD), ("download", NET_DOWN), ("upload", NET_UP),
+    ("used", MEM_GRAD[0]), ("available", MEM_GRAD[1]), ("cached", MEM_GRAD[2]), ("free", MEM_GRAD[3]),
+    ("temp", [0x4897d4, 0x5474e8, 0xff40b6])
+]
+priv const TTY_RGB: [u64; 16] = [
+    0, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
+    0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff
+]
+
+priv fn hex_color(text: str) -> Option<u64> {
+    if text.len() != 3 && text.len() != 7 { return .None }
+    if !text.starts_with("#") { return .None }
+    let value = 0u64
+    for i in 1..text.len() {
+        let c = std.text.ascii_lower(text.byte(i))
+        if c >= 48 && c <= 57 { value = value * 16 + (c - 48).to_u64() }
+        else if c >= 97 && c <= 102 { value = value * 16 + (c - 87).to_u64() }
+        else { return .None }
+    }
+    .Some(if text.len() == 3 { value * 0x010101 } else { value })
+}
+
+priv fn parse_theme(text: str) -> Map<u64, u64> {
+    let colors = Map.new<str, u64>()
+    for line in text.lines() {
+        let row = line.trim()
+        if !row.starts_with("theme[") { continue }
+        let close = row.find("]") ?? 0
+        let first = row.find("\"") ?? 0
+        if close <= 6 || first <= close { continue }
+        let end = row.find_from("\"", first + 1) ?? 0
+        if end <= first { continue }
+        let key = row[6..close].clone()
+        let value = row[first + 1..end].clone()
+        if key == "main_bg" && value.is_empty() { colors.insert(move key, 0x1000000) }
+        else if hex_color(value) is .Some(rgb) { colors.insert(move key, rgb) }
+    }
+    let map = Map.new<u64, u64>()
+    for item in THEME_KEYS {
+        let (name, fallback) = item
+        if colors.lookup(name) is .Some(rgb) { map.insert(fallback, rgb) }
+    }
+    let main = colors.lookup("main_fg") ?? MAIN
+    let idle = colors.lookup("inactive_fg") ?? INACTIVE
+    for pct in 0..51 { map.insert(blend(MAIN, INACTIVE, pct), blend(main, idle, pct)) }
+    for item in GRADIENTS {
+        let (name, base) = item
+        let a = colors.lookup("${name}_start") ?? base[0]
+        let b = colors.lookup("${name}_end") ?? base[2]
+        let mid = colors.lookup("${name}_mid") ?? blend(a, b, 25)
+        for i in 0..101 {
+            let v = gradient(base, i)
+            let rgb = gradient([a, mid, b], i)
+            map.insert(v, rgb)
+            if name == "process" {
+                for fade in 1..47 { map.insert(blend(v, INACTIVE, fade), blend(rgb, idle, fade)) }
+            }
+        }
+    }
+    map
+}
+
+priv fn find_themes() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out: Vec<(str, str)> = [("Default", ""), ("TTY", "")]
+    let dirs: Vec<str> = []
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    let root = if xdg.is_empty() { std.path.join(home, ".config") } else { xdg.clone() }
+    if !home.is_empty() || !xdg.is_empty() {
+        dirs.push(std.path.join(root, "btop-blood/themes"))
+        dirs.push(std.path.join(root, "btop/themes"))
+    }
+    let executable = std.sys.Process.self_path() ?? ""
+    let bindir = std.path.parent(executable) ?? ""
+    if !bindir.is_empty() {
+        dirs.push(std.path.join(bindir, "../share/btop/themes"))
+        dirs.push(std.path.join(bindir, "../themes"))
+    }
+    for dir in ["themes", "/opt/homebrew/share/btop/themes", "/usr/local/share/btop/themes", "/usr/share/btop/themes"] {
+        dirs.push(dir.clone())
+    }
+    let used = Set.new<str>()
+    for dir in dirs {
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        entries.sort_by(|a, b| std.text.cmp(a.name, b.name))
+        for e in entries {
+            if e.hidden || !e.name.ends_with(".theme") { continue }
+            let name = e.name[0..e.name.len() - 6].clone()
+            if !used.insert(name.clone()) { continue }
+            out.push((move name, std.path.join(dir, e.name)))
+        }
+    }
+    out
+}
+
+priv fn activate_theme(mut app: App, name: str) needs { std.sys.Fs } {
+    if name.contains("/") {
+        let text = proc_text(name)
+        if !text.is_empty() {
+            app.theme_name = name.clone()
+            app.theme = parse_theme(text)
+            return
+        }
+    }
+    for i in 0..app.themes.len() {
+        let (label, path) = app.themes[i]
+        if label != name { continue }
+        app.theme_index = i
+        app.theme_name = label.clone()
+        app.theme = if path.is_empty() { Map.new() } else { parse_theme(proc_text(path)) }
+        return
+    }
+    app.theme_index = 0
+    app.theme_name = "Default"
+    app.theme = Map.new()
+}
+
+priv fn terminal_tty(app: App) -> bool { app.tty || app.theme_name == "TTY" }
+priv fn graph_symbol(app: App, box: u64) -> u8 {
+    if terminal_tty(app) { return 3 }
+    let specific = app.symbols[box]
+    if specific == 0 { std.num.max(1u8, app.symbols[0]) } else { specific }
+}
+priv fn number_mark(app: App, n: u64) -> str {
+    let digits: [str; 5] = ["⁰", "¹", "²", "³", "⁴"]
+    if terminal_tty(app) { "$n" } else { digits[n].clone() }
+}
+
+priv fn rgb_distance(a: u64, b: u64) -> u64 {
+    let r = (a / 65536).to_i64() - (b / 65536).to_i64()
+    let g = (a / 256 % 256).to_i64() - (b / 256 % 256).to_i64()
+    let bl = (a % 256).to_i64() - (b % 256).to_i64()
+    (2 * r * r + 3 * g * g + bl * bl).to_u64()
+}
+
+priv fn tty_index(rgb: u64) -> u64 {
+    match rgb {
+        CPU_BOX => 2, MEM_BOX => 3, NET_BOX => 4, PROC_BOX => 1, DIV | INACTIVE | GRAPH_TEXT => 8,
+        MAIN => 7, TITLE => 15, HOT => 9, 0x6a2f2f => 1,
+        _ => {
+            let best: u64 = 0
+            let distance = rgb_distance(rgb, 0)
+            for i in 1..16 {
+                let d = rgb_distance(rgb, TTY_RGB[i])
+                if d < distance { best = i; distance = d }
+            }
+            best
+        }
+    }
+}
+
+priv fn indexed_color(rgb: u64) -> u64 {
+    let r = rgb / 65536
+    let g = rgb / 256 % 256
+    let b = rgb % 256
+    if r == g && r == b {
+        return if r < 8 { 16 } else if r >= 248 { 231 } else { 232 + (r - 8) / 10 }
+    }
+    16 + (r * 5 + 127) / 255 * 36 + (g * 5 + 127) / 255 * 6 + (b * 5 + 127) / 255
+}
+
+// Re-map the renderer's canonical palette, preserving its cursor/style sequences.
+priv fn recolor(out: str, app: App) -> str {
+    let tty = terminal_tty(app)
+    if !app.color || (app.theme.len() == 0 && !tty && app.truecolor && app.background) { return out.clone() }
+    let result = ""
+    let i: u64 = 0
+    while i < out.len() {
+        let at = out.find_from("\x1b[", i) ?? out.len()
+        result.push(out[i..at])
+        if at == out.len() { break }
+        let is_fg = out[at..out.len()].starts_with("\x1b[38;2;")
+        let is_bg = out[at..out.len()].starts_with("\x1b[48;2;")
+        if !is_fg && !is_bg { result.push("\x1b["); i = at + 2; continue }
+        let end = out.find_from("m", at + 7) ?? out.len()
+        let v = out[at + 7..end].clone().split(";")
+        if v.len() != 3 { result.push(out[at..end]); i = end; continue }
+        let rgb = uint(v[0]) * 65536 + uint(v[1]) * 256 + uint(v[2])
+        let mapped = app.theme.lookup(rgb) ?? rgb
+        if is_bg && rgb == 0 && (!app.background || mapped == 0x1000000) { result.push("\x1b[49m") }
+        else if tty {
+            let c = tty_index(rgb)
+            let base: u64 = if is_bg { 40 } else { 30 }
+            result.push("\x1b[${base + c % 8 + (if c >= 8 { 60 } else { 0 })}m")
+        } else if !app.truecolor {
+            result.push("\x1b[${if is_bg { 48u64 } else { 38u64 }};5;${indexed_color(mapped)}m")
+        } else { result.push(if is_bg { bg(true, mapped) } else { fg(true, mapped) }) }
+        i = std.num.min(out.len(), end + 1)
+    }
+    result
+}
+
+test "upstream theme files can override colors and preserve transparency" {
+    let palette = parse_theme("theme[main_bg]=\"\"\ntheme[cpu_box]=\"#aabbcc\"\ntheme[hi_fg]=\"#dd\"")
+    assert (palette.lookup(0) ?? 0) == 0x1000000
+    assert (palette.lookup(CPU_BOX) ?? 0) == 0xaabbcc
+    assert (palette.lookup(HOT) ?? 0) == 0xdddddd
+}

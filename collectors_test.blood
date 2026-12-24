@@ -1,0 +1,95 @@
+namespace btop_blood
+
+test "Linux CPU ignores guest fields and counts iowait as idle" {
+    let s = Sample {}
+    linux_cpu("cpu  100 10 50 200 25 5 10 4 8 3\ncpu0 10 1 5 20 2 0 1 0\n", mut s)
+    assert s.cpu.total == 404
+    assert s.cpu.idle == 225
+    assert s.cores.len() == 1
+    assert s.cores[0].ticks.idle == 22
+    let malformed = Sample {}
+    linux_cpu("cpu 1 2\n", mut malformed)
+    assert malformed.cpu.total == 0
+}
+
+test "Linux memory uses MemAvailable even when it is zero" {
+    let ram = linux_memory("MemTotal: 3000 kB\nMemFree: 20 kB\nMemAvailable: 0 kB\nSwapTotal: 200 kB\nSwapFree: 60 kB\n")
+    assert ram.used == 3000 * 1024
+    assert ram.swap_used == 140 * 1024
+    let older = linux_memory("MemTotal: 2000 kB\nMemFree: 50 kB\nBuffers: 10 kB\nCached: 500 kB")
+    assert older.used == 1440 * 1024
+}
+
+test "Linux network parser reads byte counters not packet counts" {
+    let interfaces = linux_net("Inter-| Receive | Transmit\n enp0s1: 5000000000 2 3 4 5 6 7 8 900 10 11 12 13 14 15 16\nshort: 1 2")
+    assert interfaces.len() == 1
+    assert interfaces[0].name == "enp0s1"
+    assert interfaces[0].rx == 5000000000
+    assert interfaces[0].tx == 900
+}
+
+test "macOS netstat omits addresses on some link rows and duplicates IP rows" {
+    let interfaces = mac_net("Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll\nlo0 16384 <Link#1> 4 0 100 5 0 210 0\nlo0 16384 127 127.0.0.1 4 - 100 5 - 210 -\nen0 1500 <Link#2> ab:cd:ef 20 0 4000 9 0 2000 0\nutun0* 1500 <Link#3> 0 0 0 0 0 0 0")
+    assert interfaces.len() == 2
+    assert interfaces[0].rx == 100
+    assert interfaces[0].tx == 210
+    assert interfaces[1].name == "en0"
+    assert interfaces[1].rx == 4000
+}
+
+test "sampling uses elapsed time and handles counter resets" {
+    let old = Sample { cpu: Cpu { total: 1000, idle: 250 }, time: 1000000000,
+        nets: [Net { name: "en0", rx: 200, tx: 900 }] }
+    let next = Sample { cpu: Cpu { total: 1100, idle: 280 }, time: 1500000000,
+        nets: [Net { name: "lo0", rx: 1000, tx: 1000 }, Net { name: "en0", rx: 1000, tx: 100 }] }
+    update_rates(mut next, old)
+    assert next.cpu_use is .Some(70)
+    assert next.nets[1].down is .Some(1600)
+    assert next.nets[1].up.is_none()
+    assert next.nets[0].down.is_none()
+}
+
+test "ps and df preserve spaces in the final field" {
+    let p = parse_procs("   27 1 12.5 540 user /Some Path/Example App\nbad\n")
+    assert p.len() == 1
+    assert p[0].cpu == 125
+    assert p[0].rss == 540 * 1024
+    assert p[0].command == "/Some Path/Example App"
+    let d = parse_disks("Filesystem Blocks Used Available Capacity Mounted on\n/dev/disk1 8192 4096 3880 51% /Volumes/My Disk\n")
+    assert d.len() == 1
+    assert d[0].path == "/Volumes/My Disk"
+    assert d[0].available == 3880 * 1024
+}
+
+test "disk byte counters come from sectors on Linux and bytes on macOS" {
+    let linux = disk_counters("8 0 sda 101 0 40 0 98 0 80 0 0 33 12\n", true)
+    let l = linux.lookup("sda") ?? DiskCounters { read: 0, write: 0 }
+    assert l.read == 40 * 512
+    assert l.write == 80 * 512
+    assert l.millis == 33
+    let mac = disk_counters("disk3s1 81920 17920\n", false)
+    let m = mac.lookup("disk3s1") ?? DiskCounters { read: 0, write: 0 }
+    assert m.read == 81920 && m.write == 17920
+}
+
+test "process view sorts, filters, and builds a tree from the matching rows" {
+    let procs = parse_procs("20 10 9.5 640 alice Helper\n10 1 0.1 487 root Agent\n30 1 1.2 2048 bob Worker")
+    let flat = process_view(procs, "", 0, false, false, Set.new())
+    assert flat[0].index == 0
+    let tree = process_view(procs, "", 1, false, true, Set.new())
+    assert tree[0].index == 1
+    assert tree[1].index == 0
+    assert tree[1].depth == 1
+    let filtered = process_view(procs, "ALICE", 6, false, true, Set.new())
+    assert filtered.len() == 1
+    assert filtered[0].depth == 0
+    let collapsed = Set.new<u64>()
+    let _ = collapsed.insert(10)
+    let hidden = process_view(procs, "", 1, false, true, collapsed)
+    assert hidden.len() == 2 && hidden[0].index == 1 && hidden[1].index == 2
+}
+
+test "display clips by terminal cells and replaces escape bytes" {
+    assert visual("a界b", 3, true) == "a界"
+    assert visual("\x1b[31m", 8, false) == "�[31m"
+}

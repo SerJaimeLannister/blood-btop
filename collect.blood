@@ -1,0 +1,427 @@
+namespace btop_blood
+
+extern service Mach {
+    fn stats(mut out: [u64]) -> i32 = "bt_mach_stats"
+    fn load(mut out: [f64]) -> i32 = "bt_load_average"
+    fn temp() -> i32 = "bt_cpu_temperature"
+    fn name(pid: u32, mut out: [u8], mut counts: [u64]) -> i32 = "bt_proc_name"
+    fn disk_io(mut out: [u8]) -> i32 = "bt_disk_counters"
+}
+
+@derive(Copy)
+priv struct Cpu {
+    priv total: u64 = 0
+    priv idle: u64 = 0
+}
+
+priv struct Core {
+    priv id: u64
+    priv ticks: Cpu
+    priv use: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct Memory {
+    priv total: u64 = 0
+    priv used: u64 = 0
+    priv free: u64 = 0
+    priv cached: u64 = 0
+    priv swap: u64 = 0
+    priv swap_used: u64 = 0
+}
+
+priv struct Disk {
+    priv path: str
+    priv device: str
+    priv total: u64
+    priv used: u64
+    priv available: u64
+}
+
+@derive(Copy)
+priv struct DiskCounters {
+    priv read: u64
+    priv write: u64
+    priv millis: u64 = 0
+}
+
+priv struct Net {
+    priv name: str
+    priv address: str = ""
+    priv rx: u64
+    priv tx: u64
+    priv down: Option<u64> = .None
+    priv up: Option<u64> = .None
+}
+
+priv struct Proc {
+    priv pid: u64
+    priv parent: u64
+    priv cpu: u64
+    priv rss: u64
+    priv user: str
+    priv command: str
+    priv program: str = ""
+    priv status: str = ""
+    priv elapsed: str = ""
+    priv threads: u64 = 0
+}
+
+priv struct Sample {
+    priv cpu: Cpu = Cpu {}
+    priv cpu_use: Option<u64> = .None
+    priv cores: Vec<Core> = []
+    priv uptime: u64 = 0
+    priv load: str = ""
+    priv temp: u64 = 0
+    priv mem: Memory = Memory {}
+    priv disks: Vec<Disk> = []
+    priv disk_io: Map<str, DiskCounters> = Map.new()
+    priv nets: Vec<Net> = []
+    priv processes: Vec<Proc> = []
+    priv time: u64 = 0
+}
+
+priv fn uint(s: str) -> u64 {
+    std.num.parse_u64(s) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+}
+
+priv fn sub(a: u64, b: u64) -> u64 {
+    a - std.num.min(a, b)
+}
+
+priv fn ratio(a: u64, b: u64) -> u64 {
+    if b == 0 { 0 } else { std.num.min(100, (100.0 * a.to_f64() / b.to_f64()).to_u64()) }
+}
+
+// Leave the last field intact for commands and mount points containing spaces.
+priv fn fields(s: str, limit: u64) -> Vec<str> {
+    let result: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && (s.byte(i) == 32 || s.byte(i) == 9) { i += 1 }
+        if i == s.len() { break }
+        let start = i
+        if limit != 0 && result.len() + 1 == limit {
+            result.push(s[start..s.len()].clone())
+            break
+        }
+        while i < s.len() && s.byte(i) != 32 && s.byte(i) != 9 { i += 1 }
+        result.push(s[start..i].clone())
+    }
+    result
+}
+
+priv fn command(path: str, move args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(path)
+    cmd.args = move args
+    cmd.env = .Some(["LC_ALL=C"])
+    cmd.timeout_ns = 1500000000
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
+    if out.status is .Code(0) { out.stdout.clone() } else { "" }
+}
+
+priv fn proc_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+}
+
+priv fn cpu_fields(f: Vec<str>) -> Cpu {
+    if f.len() < 5 { return Cpu {} }
+    let total: u64 = 0
+    // guest and guest_nice are already included in user/nice.
+    for i in 1..std.num.min(f.len(), 9) { total += uint(f[i]) }
+    let wait = if f.len() > 5 { uint(f[5]) } else { 0 }
+    Cpu { total, idle: uint(f[4]) + wait }
+}
+
+priv fn linux_cpu(text: str, mut s: Sample) {
+    for line in text.lines() {
+        if !line.starts_with("cpu") { break }
+        let f = fields(line, 0)
+        if f.len() < 5 { continue }
+        if f[0] == "cpu" { s.cpu = cpu_fields(f); continue }
+        let name = f[0]
+        if name.len() < 4 { continue }
+        let id = std.num.parse_u64(name[3..name.len()]) catch {
+            std.Malformed { .. } => continue, std.Overflow { .. } => continue
+        }
+        s.cores.push(Core { id, ticks: cpu_fields(f) })
+    }
+}
+
+priv fn linux_memory(text: str) -> Memory {
+    let mem = Memory {}
+    let available: u64 = 0
+    let available_known = false
+    let fallback: u64 = 0
+    let swap_free: u64 = 0
+    for line in text.lines() {
+        let f = fields(line, 0)
+        if f.len() < 2 { continue }
+        let bytes = uint(f[1]) * 1024
+        match f[0] {
+            "MemTotal:" => { mem.total = bytes }
+            "MemAvailable:" => { available = bytes; available_known = true }
+            "MemFree:" => { mem.free = bytes; fallback += bytes }
+            "Cached:" => { mem.cached = bytes; fallback += bytes }
+            "Buffers:" => { fallback += bytes }
+            "SwapTotal:" => { mem.swap = bytes }
+            "SwapFree:" => { swap_free = bytes }
+            _ => {}
+        }
+    }
+    mem.used = sub(mem.total, if available_known { available } else { fallback })
+    mem.swap_used = sub(mem.swap, swap_free)
+    mem
+}
+
+priv fn linux_net(text: str) -> Vec<Net> {
+    let nets: Vec<Net> = []
+    for line in text.lines() {
+        let split = line.find(":") catch { std.NotFound { .. } => continue }
+        let f = fields(line[split + 1..line.len()], 0)
+        if f.len() < 16 { continue }
+        nets.push(Net { name: line[0..split].trim(), rx: uint(f[0]), tx: uint(f[8]) })
+    }
+    nets
+}
+
+priv fn mac_net(text: str) -> Vec<Net> {
+    let nets: Vec<Net> = []
+    for line in text.lines() {
+        let f = fields(line, 0)
+        if f.len() < 10 { continue }
+        if !f[2].starts_with("<Link#") {
+            if f[3].contains(".") {
+                let i = net_index(nets, f[0])
+                if i < nets.len() && nets[i].address.is_empty() { nets[i].address = f[3].clone() }
+            }
+            continue
+        }
+        // The hardware address field is blank on some interfaces, e.g. lo0.
+        let n = f.len()
+        let name = f[0]
+        if name.ends_with("*") { continue }
+        nets.push(Net { name: name.clone(), rx: uint(f[n - 5]), tx: uint(f[n - 2]) })
+    }
+    nets
+}
+
+priv fn parse_disks(text: str) -> Vec<Disk> {
+    let disks: Vec<Disk> = []
+    for line in text.lines() {
+        let f = fields(line, 6)
+        if f.len() != 6 || !f[5].starts_with("/") { continue }
+        let total = uint(f[1]) * 1024
+        if total == 0 { continue }
+        let names = f[0].split("/")
+        let device = names[names.len() - 1].clone()
+        disks.push(Disk { path: f[5].clone(), device, total, used: uint(f[2]) * 1024, available: uint(f[3]) * 1024 })
+    }
+    disks
+}
+
+priv fn disk_counters(text: str, linux: bool) -> Map<str, DiskCounters> {
+    let result = Map.new<str, DiskCounters>()
+    for line in text.lines() {
+        let f = fields(line, 0)
+        if linux && f.len() >= 13 {
+            result.insert(f[2].clone(), DiskCounters { read: uint(f[5]) * 512, write: uint(f[9]) * 512, millis: uint(f[12]) })
+        } else if !linux && f.len() == 3 {
+            result.insert(f[0].clone(), DiskCounters { read: uint(f[1]), write: uint(f[2]) })
+        }
+    }
+    result
+}
+
+priv fn parse_procs(text: str) -> Vec<Proc> {
+    let procs: Vec<Proc> = []
+    for line in text.lines() {
+        let f = fields(line, 6)
+        if f.len() != 6 { continue }
+        let pid = uint(f[0])
+        if pid == 0 { continue }
+        let cpu = std.num.parse_f64(f[2]) catch { std.Malformed { .. } => 0.0 }
+        procs.push(Proc { pid, parent: uint(f[1]), cpu: (cpu * 10.0 + 0.5).to_u64(), rss: uint(f[3]) * 1024,
+            user: f[4].clone(), command: f[5].clone() })
+    }
+    procs
+}
+
+priv fn process_name(command: str) -> str {
+    let end = command.len()
+    // macOS applications commonly have spaces inside the executable path.
+    let app = command.find(".app/Contents/MacOS/") ?? end
+    let start = if app < end { app + 20 } else { 0 }
+    let stop = command.find_from(" ", start) ?? end
+    let part = command[0..stop].clone()
+    let names = part.split("/")
+    if names.is_empty() { part.clone() } else { names[names.len() - 1].clone() }
+}
+
+priv fn live_processes(text: str) -> Vec<Proc> needs { Mach } {
+    let procs: Vec<Proc> = []
+    for line in text.lines() {
+        let cols = if std.os.target() is .Linux { 9 } else { 8 }
+        let f = fields(line, cols)
+        if f.len() != cols { continue }
+        let pid = uint(f[0])
+        if pid == 0 { continue }
+        let cpu = std.num.parse_f64(f[2]) catch { std.Malformed { .. } => 0.0 }
+        let status = if f[5].starts_with("R") { "Running" }
+            else if f[5].starts_with("S") || f[5].starts_with("I") { "Sleeping" }
+            else if f[5].starts_with("Z") { "Zombie" }
+            else if f[5].starts_with("D") || f[5].starts_with("U") { "Waiting" }
+            else if f[5].starts_with("T") { "Stopped" } else { f[5].clone() }
+        let name = ""
+        let threads = if cols == 9 { uint(f[7]) } else { 0 }
+        if std.os.target() is .MacOs {
+            let scratch: [u8; 128] = [0; 128]
+            let counts: [u64; 1] = [0]
+            let got = Mach.name(pid.to_u32(), mut scratch[..], mut counts[..])
+            threads = counts[0]
+            if got > 0 { name = std.text.from_utf8_slice(scratch[0..got.to_u64()]) ?? "" }
+        }
+        let cmd = f[cols - 1]
+        if name.is_empty() { name = process_name(cmd) }
+        procs.push(Proc { pid, parent: uint(f[1]), cpu: (cpu * 10.0 + 0.5).to_u64(), rss: uint(f[3]) * 1024,
+            user: f[4].clone(), command: cmd.clone(), program: move name, status, elapsed: f[6].clone(), threads })
+    }
+    procs
+}
+
+priv fn decimal(n: u64, decimals: u64) -> str {
+    if decimals == 1 { "${n / 10}.${n % 10}" }
+    else { "${n / 100}.${n / 10 % 10}${n % 10}" }
+}
+
+priv fn cpu_name() -> str needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        let name = command("/usr/sbin/sysctl", ["-n", "machdep.cpu.brand_string"]).trim()
+        if name.starts_with("Apple ") { return name[6..name.len()].clone() }
+        return name
+    }
+    for line in proc_text("/proc/cpuinfo").lines() {
+        if line.starts_with("model name") {
+            let sep = line.find(":") ?? line.len()
+            if sep < line.len() { return line[sep + 1..line.len()].trim() }
+        }
+    }
+    "CPU"
+}
+
+priv fn battery() -> str needs { std.sys.Process } {
+    if !(std.os.target() is .MacOs) { return "" }
+    for line in command("/usr/bin/pmset", ["-g", "batt"]).lines() {
+        if !line.contains("Battery-") { continue }
+        let end = line.find("%") ?? line.len()
+        if end == line.len() { continue }
+        let start = end
+        while start > 0 && line.byte(start - 1) >= 48 && line.byte(start - 1) <= 57 { start -= 1 }
+        let value = uint(line[start..end])
+        let mode = if line.contains("discharging") { "▼" } else if line.contains("charging;") { "▲" } else { "=" }
+        let remaining = ""
+        for s in fields(line, 0) { if s.contains(":") && s.len() <= 5 { remaining = s.clone(); break } }
+        return "BAT$mode $value%${if remaining.is_empty() { "" } else { " $remaining" }}"
+    }
+    ""
+}
+
+priv fn rate(current: u64, old: u64, nanos: u64) -> Option<u64> {
+    if current < old || nanos == 0 { return .None }
+    .Some((sub(current, old).to_f64() * 1000000000.0 / nanos.to_f64()).to_u64())
+}
+
+priv fn cpu_rate(current: Cpu, previous: Cpu, last: Option<u64>) -> Option<u64> {
+    if previous.total > 0 && current.total > previous.total && current.idle >= previous.idle {
+        let elapsed = current.total - previous.total
+        return .Some(ratio(sub(elapsed, current.idle - previous.idle), elapsed))
+    }
+    if current.total > 0 && current.total == previous.total && current.idle == previous.idle {
+        // Mach may briefly return the same tick snapshot at short intervals.
+        return last
+    }
+    .None
+}
+
+priv fn update_rates(mut next: Sample, previous: Sample) {
+    next.cpu_use = cpu_rate(next.cpu, previous.cpu, previous.cpu_use)
+    let j: u64 = 0
+    // Both collectors enumerate cores in ID order; account for offline cores.
+    for i in 0..next.cores.len() {
+        let id = next.cores[i].id
+        while j < previous.cores.len() && previous.cores[j].id < id { j += 1 }
+        if j < previous.cores.len() && previous.cores[j].id == id {
+            next.cores[i].use = cpu_rate(next.cores[i].ticks, previous.cores[j].ticks, previous.cores[j].use)
+        }
+    }
+    for i in 0..next.nets.len() {
+        for old in previous.nets {
+            if next.nets[i].name != old.name { continue }
+            let elapsed = sub(next.time, previous.time)
+            next.nets[i].down = rate(next.nets[i].rx, old.rx, elapsed)
+            next.nets[i].up = rate(next.nets[i].tx, old.tx, elapsed)
+            break
+        }
+    }
+}
+
+priv fn sample(now: u64, previous: Sample, collect_processes: bool) -> Sample needs { Mach, std.sys.Process, std.sys.Fs } {
+    let next = Sample { time: now }
+    if std.os.target() is .Linux {
+        linux_cpu(proc_text("/proc/stat"), mut next)
+        let uptime = proc_text("/proc/uptime")
+        let dot = uptime.find(".") catch { std.NotFound { .. } => 0 }
+        next.uptime = uint(uptime[0..dot])
+        next.mem = linux_memory(proc_text("/proc/meminfo"))
+        next.nets = linux_net(proc_text("/proc/net/dev"))
+        let disks = parse_disks(command("/bin/df", ["-kP", "-l", "-x", "tmpfs", "-x", "devtmpfs"]))
+        for d in disks { if d.path == "/" { next.disks.push(d.clone()) } }
+        for d in disks { if d.path != "/" && d.path != "/etc/hosts" && d.path != "/etc/hostname" && d.path != "/etc/resolv.conf" { next.disks.push(d.clone()) } }
+        next.disk_io = disk_counters(proc_text("/proc/diskstats"), true)
+    } else {
+        let raw: [u64; 526] = [0; 526]
+        let flags = Mach.stats(mut raw[..])
+        if (flags & 1) != 0 {
+            next.cpu = Cpu { total: raw[0] + raw[1] + raw[2] + raw[3], idle: raw[3] }
+        }
+        if (flags & 2) != 0 {
+            next.mem.total = raw[4]
+            next.mem.used = std.num.min(raw[4], raw[5] + raw[6])
+            next.mem.free = raw[12]
+            next.mem.cached = raw[13]
+        }
+        if (flags & 4) != 0 {
+            next.mem.swap = raw[8]
+            next.mem.swap_used = raw[9]
+        }
+        next.uptime = raw[10]
+        for i in 0..raw[11] {
+            next.cores.push(Core { id: i, ticks: Cpu { total: raw[14 + i * 2], idle: raw[15 + i * 2] } })
+        }
+        next.nets = mac_net(command("/usr/sbin/netstat", ["-ibn"]))
+        let mountpoint = if (std.sys.Fs.exists("/System/Volumes/Data") ?? false) { "/System/Volumes/Data" } else { "/" }
+        next.disks = parse_disks(command("/bin/df", ["-kP", mountpoint.clone()]))
+        for d in parse_disks(command("/bin/df", ["-kP", "-l"])) {
+            if d.path != "/" && d.path != mountpoint && !d.path.starts_with("/dev") { next.disks.push(d.clone()) }
+        }
+        next.temp = std.num.max(0i32, Mach.temp()).to_u64()
+        let io: [u8; 8192] = [0; 8192]
+        let got = Mach.disk_io(mut io[..])
+        if got > 0 {
+            let text = std.text.from_utf8_slice(io[0..got.to_u64()]) ?? ""
+            next.disk_io = disk_counters(text, false)
+        }
+    }
+    let load: [f64; 3] = [0.0; 3]
+    if Mach.load(mut load[..]) == 3 {
+        next.load = "${decimal((load[0] * 100.0 + 0.5).to_u64(), 2)}  ${decimal((load[1] * 100.0 + 0.5).to_u64(), 2)}  ${decimal((load[2] * 100.0 + 0.5).to_u64(), 2)}"
+    }
+    if collect_processes {
+        let fmt = if std.os.target() is .Linux { "pid=,ppid=,pcpu=,rss=,user=,state=,etime=,nlwp=,args=" }
+            else { "pid=,ppid=,pcpu=,rss=,user=,state=,etime=,args=" }
+        next.processes = live_processes(command("/bin/ps", ["-ww", "-axo", fmt.clone()]))
+    }
+    update_rates(mut next, previous)
+    next
+}

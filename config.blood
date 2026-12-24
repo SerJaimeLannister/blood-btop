@@ -1,0 +1,144 @@
+namespace btop_blood
+
+priv struct Settings {
+    priv update: u64 = 2000
+    priv sort: u64 = 0
+    priv reverse: bool = false
+    priv tree: bool = false
+    priv iface: str = ""
+    priv boxes: u8 = 15
+    priv cpu_bottom: bool = false
+    priv cpu_single: bool = false
+    priv cpu_invert: bool = true
+    priv show_uptime: bool = true
+    priv show_battery: bool = true
+    priv show_temp: bool = true
+    priv clock_format: str = "%X"
+    priv mem_below_net: bool = false
+    priv proc_left: bool = false
+    priv per_core: bool = false
+    priv proc_mem_bytes: bool = true
+    priv proc_colors: bool = true
+    priv proc_gradient: bool = true
+    priv proc_graphs: bool = true
+    priv show_disks: bool = true
+    priv io_mode: bool = false
+    priv io_combined: bool = false
+    priv io_stat: bool = true
+    priv mem_graphs: bool = true
+    priv net_auto: bool = true
+    priv net_sync: bool = true
+    priv rounded: bool = true
+    priv tty: bool = false
+    priv background: bool = true
+    priv truecolor: bool = true
+    priv theme: str = "Default"
+    priv symbols: [u8; 5] = [1, 0, 0, 0, 0]
+}
+
+priv fn interval_valid(ms: u64) -> bool { ms >= 100 && ms <= 86400000 }
+
+priv fn truth(value: str, otherwise: bool) -> bool {
+    if value == "True" || value == "true" { true }
+    else if value == "False" || value == "false" { false } else { otherwise }
+}
+
+priv fn symbol(value: str, otherwise: u8) -> u8 {
+    match value { "default" => 0, "braille" => 1, "block" => 2, "tty" => 3, _ => otherwise }
+}
+
+priv fn parse_settings(text: str) -> Settings {
+    let cfg = Settings {}
+    for line in text.lines() {
+        let pair = line.trim()
+        if pair.starts_with("#") { continue }
+        let sep = pair.find("=") catch { std.NotFound { .. } => continue }
+        let key = pair[0..sep].trim()
+        let value = pair[sep + 1..pair.len()].trim()
+        let val = if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+            value[1..value.len() - 1].clone()
+        } else { value.clone() }
+        match key {
+            "update_ms" => { let ms = uint(val); if interval_valid(ms) { cfg.update = ms } }
+            "proc_reversed" => { cfg.reverse = truth(val, cfg.reverse) }
+            "proc_tree" => { cfg.tree = truth(val, cfg.tree) }
+            "cpu_bottom" => { cfg.cpu_bottom = truth(val, cfg.cpu_bottom) }
+            "cpu_invert_lower" => { cfg.cpu_invert = truth(val, cfg.cpu_invert) }
+            "cpu_single_graph" => { cfg.cpu_single = truth(val, cfg.cpu_single) }
+            "show_uptime" => { cfg.show_uptime = truth(val, cfg.show_uptime) }
+            "show_battery" => { cfg.show_battery = truth(val, cfg.show_battery) }
+            "check_temp" => { cfg.show_temp = truth(val, cfg.show_temp) }
+            "clock_format" => { cfg.clock_format = val.clone() }
+            "mem_below_net" => { cfg.mem_below_net = truth(val, cfg.mem_below_net) }
+            "proc_left" => { cfg.proc_left = truth(val, cfg.proc_left) }
+            "proc_per_core" => { cfg.per_core = truth(val, cfg.per_core) }
+            "proc_mem_bytes" => { cfg.proc_mem_bytes = truth(val, cfg.proc_mem_bytes) }
+            "proc_colors" => { cfg.proc_colors = truth(val, cfg.proc_colors) }
+            "proc_gradient" => { cfg.proc_gradient = truth(val, cfg.proc_gradient) }
+            "proc_cpu_graphs" => { cfg.proc_graphs = truth(val, cfg.proc_graphs) }
+            "show_disks" => { cfg.show_disks = truth(val, cfg.show_disks) }
+            "io_mode" => { cfg.io_mode = truth(val, cfg.io_mode) }
+            "io_graph_combined" => { cfg.io_combined = truth(val, cfg.io_combined) }
+            "show_io_stat" => { cfg.io_stat = truth(val, cfg.io_stat) }
+            "mem_graphs" => { cfg.mem_graphs = truth(val, cfg.mem_graphs) }
+            "net_auto" => { cfg.net_auto = truth(val, cfg.net_auto) }
+            "net_sync" => { cfg.net_sync = truth(val, cfg.net_sync) }
+            "rounded_corners" => { cfg.rounded = truth(val, cfg.rounded) }
+            "force_tty" => { cfg.tty = truth(val, cfg.tty) }
+            "theme_background" => { cfg.background = truth(val, cfg.background) }
+            "truecolor" => { cfg.truecolor = truth(val, cfg.truecolor) }
+            "color_theme" => { cfg.theme = val.clone() }
+            "graph_symbol" => { cfg.symbols[0] = symbol(val, cfg.symbols[0]) }
+            "graph_symbol_cpu" => { cfg.symbols[1] = symbol(val, cfg.symbols[1]) }
+            "graph_symbol_mem" => { cfg.symbols[2] = symbol(val, cfg.symbols[2]) }
+            "graph_symbol_net" => { cfg.symbols[3] = symbol(val, cfg.symbols[3]) }
+            "graph_symbol_proc" => { cfg.symbols[4] = symbol(val, cfg.symbols[4]) }
+            "proc_sorting" => {
+                cfg.sort = match val {
+                    "cpu lazy" => 0
+                    "cpu direct" => 7
+                    "memory" => 6
+                    "pid" => 1
+                    "program" | "name" => 2
+                    "arguments" | "command" => 3
+                    "threads" => 4
+                    "user" => 5
+                    _ => cfg.sort
+                }
+            }
+            "net_iface" => { cfg.iface = val.clone() }
+            "shown_boxes" => {
+                let mask = 0u8
+                for name in fields(val, 0) {
+                    mask = mask | (match name {
+                        "cpu" => 1u8
+                        "mem" => 2u8
+                        "net" => 4u8
+                        "proc" => 8u8
+                        _ => 0u8
+                    })
+                }
+                if mask != 0 { cfg.boxes = mask }
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
+priv fn config_path() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if !xdg.is_empty() { return std.path.join(xdg, "btop-blood/btop.conf") }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { "" } else { std.path.join(home, ".config/btop-blood/btop.conf") }
+}
+
+test "settings parse btop keys and ignore unknown or invalid values" {
+    let cfg = parse_settings("# comment\nupdate_ms = 1000\nupdate_ms = 5\nproc_sorting = \"memory\"\nproc_tree = True\nproc_reversed = false\nshown_boxes = \"cpu proc gpu0\"\nnet_iface = \"en0\"\nunknown = true\n")
+    assert cfg.update == 1000
+    assert cfg.tree
+    assert !cfg.reverse
+    assert cfg.sort == 6
+    assert cfg.boxes == 9
+    assert cfg.iface == "en0"
+}
