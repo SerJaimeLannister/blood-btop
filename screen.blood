@@ -124,14 +124,19 @@ priv fn frame(mut out: str, r: Rect, shade: u64, color: bool, rounded: bool, cle
     let rule = std.text.repeat("─", r.w - 2)
     let top = if rounded { "╭$rule╮" } else { "┌$rule┐" }
     let bottom = if rounded { "╰$rule╯" } else { "└$rule┘" }
-    let fill = "│${std.text.repeat(" ", r.w - 2)}│"
-    put(mut out, r.y, r.x, r.w, top, style, false)
-    put(mut out, r.y + r.h - 1, r.x, r.w, bottom, style, false)
+    let fill = if clear { "│${std.text.repeat(" ", r.w - 2)}│" } else { "" }
+    out.push(style)
+    goto_cell(mut out, r.y, r.x)
+    out.push(top)
+    goto_cell(mut out, r.y + r.h - 1, r.x)
+    out.push(bottom)
     for i in 1..r.h - 1 {
-        if clear { put(mut out, r.y + i, r.x, r.w, fill, style, false) }
+        goto_cell(mut out, r.y + i, r.x)
+        if clear { out.push(fill) }
         else {
-            put(mut out, r.y + i, r.x, 1, "│", style, false)
-            put(mut out, r.y + i, r.x + r.w - 1, 1, "│", style, false)
+            out.push("│")
+            goto_cell(mut out, r.y + i, r.x + r.w - 1)
+            out.push("│")
         }
     }
 }
@@ -252,16 +257,23 @@ priv fn graph(mut out: str, r: Rect, values: Vec<u64>, scale: u64, inverted: boo
     for y in 0..r.h {
         let row = if inverted { y } else { r.h - 1 - y }
         goto_cell(mut out, r.y + y, r.x)
-        out.push(fg(color, gradient(grad, (row * 100 + 25) / r.h)))
+        let active = fg(color, gradient(grad, (row * 100 + 25) / r.h))
+        let idle = if trail { fg(color, INACTIVE) } else { "" }
+        let shaded = false
+        let set = false
         for x in 0..r.w {
             let idx = x * samples
             let end = idx + samples - 1
             let a = if idx < before { 0 } else { std.num.min(4, sub(heights[idx - before], row * 4)) }
             let b = if end < before { 0 } else { std.num.min(4, sub(heights[end - before], row * 4)) }
-            if a == 0 && b == 0 && trail {
-                out.push(fg(color, INACTIVE))
+            let faint = a == 0 && b == 0 && trail
+            if !set || faint != shaded {
+                if faint { out.push(idle) } else { out.push(active) }
+                shaded = faint
+                set = true
+            }
+            if faint {
                 std.text.push_char(mut out, std.text.Char(graph_cell(1, 1, false, mode)))
-                out.push(fg(color, gradient(grad, (row * 100 + 25) / r.h)))
             } else { std.text.push_char(mut out, std.text.Char(graph_cell(a, b, inverted, mode))) }
         }
     }

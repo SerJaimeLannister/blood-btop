@@ -308,6 +308,7 @@ priv fn interactive(mut app: App) -> u8
     let deadline = host.now()
     let battery_due = deadline
     app.cpu_name = cpu_name()
+    let _ = profile_stage(app.profile, "cpu-name", deadline)
     let redraw = true
     let input = std.bytes.Bytes.new()
     let stream = terminal.input_stream()
@@ -320,7 +321,9 @@ priv fn interactive(mut app: App) -> u8
             let local = std.time.local(time) catch { std.sys.IoError { .. } => std.time.utc(time) }
             app.clock = std.time.format_civil(local, app.clock_format.replace("%X", "%H:%M:%S"))
             if stamp >= battery_due {
-                app.battery = battery()
+                let begin = if app.profile { host.now() } else { 0 }
+                if app.show_battery && has(app, 1) { app.battery = battery() }
+                let _ = profile_stage(app.profile, "battery", begin)
                 battery_due = stamp + 5000000000
             }
             let first = app.cpu_history.is_empty() && app.data.cpu.total > 0
@@ -329,8 +332,10 @@ priv fn interactive(mut app: App) -> u8
             redraw = true
         }
         if redraw {
+            let begin = if app.profile { host.now() } else { 0 }
             let frame = render(mut app, cols, rows)
             if !host.write("\x1b[?2026h${frame}\x1b[?2026l") { return 1 }
+            let _ = profile_stage(app.profile, "render-and-write", begin)
             redraw = false
         }
         let got = host.read(stream.wait_deadline(deadline), mut scratch[..])
@@ -381,6 +386,7 @@ priv fn run(args: Vec<str>) -> u8
     needs { Mach, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
     fails { std.sys.IoError } {
     let app = App {}
+    app.profile = (std.sys.Env.var("BTOP_PROFILE") ?? "") == "1"
     let interval = 0u64
     let config: Option<str> = .None
     let force_tty = false
@@ -475,6 +481,7 @@ priv fn run(args: Vec<str>) -> u8
         _ => { std.sys.Stdio.eprintln("btop-blood: unsupported operating system"); return 1 }
     }
     if once {
+        app.show_temp = false
         refresh(mut app, std.perf.now_ns())
         std.time.sleep(std.time.millis(250))
         refresh(mut app, std.perf.now_ns())

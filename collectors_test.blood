@@ -72,6 +72,14 @@ test "disk byte counters come from sectors on Linux and bytes on macOS" {
     assert m.read == 81920 && m.write == 17920
 }
 
+test "native process CPU is a percent of one core over elapsed sample time" {
+    assert process_cpu(1250000000, 1000000000, 500000000, 0) == 500
+    assert process_cpu(1750000000, 1000000000, 500000000, 0) == 1500
+    assert process_cpu(500000000, 1000000000, 500000000, 7) == 7
+    assert process_cpu(1000000000, 1000000000, 500000000, 7) == 0
+    assert elapsed_time(90061) == "1-01:01:01"
+}
+
 test "process view sorts, filters, and builds a tree from the matching rows" {
     let procs = parse_procs("20 10 9.5 640 alice Helper\n10 1 0.1 487 root Agent\n30 1 1.2 2048 bob Worker")
     let flat = process_view(procs, "", 0, false, false, Set.new())

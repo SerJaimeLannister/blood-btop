@@ -17,6 +17,8 @@ priv struct DiskTrend {
 }
 
 priv struct App {
+    priv profile: bool = false
+    priv collector: Collector = Collector {}
     priv data: Sample = Sample {}
     priv cpu_history: Vec<u64> = []
     priv temp_history: Vec<u64> = []
@@ -217,9 +219,11 @@ priv fn cycle_network(mut app: App, forward: bool) {
     app.tx_offset = 0
 }
 
-priv fn refresh(mut app: App, now: u64) needs { Mach, std.sys.Process, std.sys.Fs } {
+priv fn refresh(mut app: App, now: u64) needs { Mach, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let pid = selected_pid(app)
-    let next = sample(now, app.data, !app.paused)
+    let next = sample(mut app.collector, now, app.data, !app.paused, app.show_temp && has(app, 1),
+        app.show_disks && (app.io_stat || app.io_mode) && has(app, 2), app.profile)
+    let phase = if app.profile { std.perf.now_ns() } else { 0 }
     if app.paused { next.processes = move app.data.processes }
     if net_index(next.nets, app.iface) == next.nets.len() {
         app.iface = choose_interface(next.nets)
@@ -247,11 +251,11 @@ priv fn refresh(mut app: App, now: u64) needs { Mach, std.sys.Process, std.sys.F
     let amounts = [m.used, sub(m.total, m.used), m.cached, m.free]
     for i in 0..4 { history(mut app.mem_history[i], ratio(amounts[i], m.total)) }
     let io = Map.new<str, DiskTrend>()
-    let elapsed = sub(next.time, app.data.time)
+    let elapsed = sub(next.disk_time, app.data.disk_time)
     for d in next.disks {
         if next.disk_io.lookup(d.device) is .Some(now) {
             let trend = app.disk_history.remove(d.device) ?? DiskTrend {}
-            if app.data.disk_io.lookup(d.device) is .Some(old) {
+            if elapsed > 0 && app.data.disk_io.lookup(d.device) is .Some(old) {
                 let read = rate(now.read, old.read, elapsed) ?? 0
                 let written = rate(now.write, old.write, elapsed) ?? 0
                 let activity = if std.os.target() is .Linux { ratio(sub(now.millis, old.millis), elapsed / 1000000) }
@@ -277,4 +281,5 @@ priv fn refresh(mut app: App, now: u64) needs { Mach, std.sys.Process, std.sys.F
     }
     app.data = move next
     if !app.paused { rebuild(mut app, if app.selection || app.details { pid } else { 0 }) }
+    let _ = profile_stage(app.profile, "model", phase)
 }

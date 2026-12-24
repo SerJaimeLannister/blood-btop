@@ -65,7 +65,7 @@ make smoke
 python3 tests/compare_ui.py bin/btop /path/to/upstream/btop
 ```
 
-See [BENCHMARKS.md](BENCHMARKS.md) for release-build performance measurements against upstream and how to reproduce them.
+See [BENCHMARKS.md](BENCHMARKS.md) for release-build performance comparisons and instructions for profiling the collector.
 
 ### Attribution
 

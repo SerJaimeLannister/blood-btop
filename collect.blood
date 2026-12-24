@@ -4,7 +4,13 @@ extern service Mach {
     fn stats(mut out: [u64]) -> i32 = "bt_mach_stats"
     fn load(mut out: [f64]) -> i32 = "bt_load_average"
     fn temp() -> i32 = "bt_cpu_temperature"
-    fn name(pid: u32, mut out: [u8], mut counts: [u64]) -> i32 = "bt_proc_name"
+    fn processes(mut out: [u8]) -> i32 = "bt_processes"
+    fn command_line(pid: u32, mut out: [u8], mut scratch: [u8]) -> i32 = "bt_command"
+    fn username(uid: u32, mut out: [u8]) -> i32 = "bt_username"
+    fn cpu_name(mut out: [u8]) -> i32 = "bt_cpu_name"
+    fn network(mut out: [u8]) -> i32 = "bt_network"
+    fn filesystems(mut out: [u8]) -> i32 = "bt_filesystems"
+    fn battery(mut out: [u64]) -> i32 = "bt_battery"
     fn disk_io(mut out: [u8]) -> i32 = "bt_disk_counters"
 }
 
@@ -65,6 +71,19 @@ priv struct Proc {
     priv status: str = ""
     priv elapsed: str = ""
     priv threads: u64 = 0
+    priv born: u64 = 0
+    priv runtime: u64 = 0
+    priv command_at: u64 = 0
+}
+
+priv struct Collector {
+    priv process_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv args_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv users: Map<u64, str> = Map.new()
+    priv filesystem_due: u64 = 0
+    priv temperature_due: u64 = 0
+    priv disk_due: u64 = 0
+    priv started: bool = false
 }
 
 priv struct Sample {
@@ -77,6 +96,7 @@ priv struct Sample {
     priv mem: Memory = Memory {}
     priv disks: Vec<Disk> = []
     priv disk_io: Map<str, DiskCounters> = Map.new()
+    priv disk_time: u64 = 0
     priv nets: Vec<Net> = []
     priv processes: Vec<Proc> = []
     priv time: u64 = 0
@@ -259,7 +279,7 @@ priv fn process_name(command: str) -> str {
     if names.is_empty() { part.clone() } else { names[names.len() - 1].clone() }
 }
 
-priv fn live_processes(text: str) -> Vec<Proc> needs { Mach } {
+priv fn live_processes(text: str) -> Vec<Proc> {
     let procs: Vec<Proc> = []
     for line in text.lines() {
         let cols = if std.os.target() is .Linux { 9 } else { 8 }
@@ -273,21 +293,89 @@ priv fn live_processes(text: str) -> Vec<Proc> needs { Mach } {
             else if f[5].starts_with("Z") { "Zombie" }
             else if f[5].starts_with("D") || f[5].starts_with("U") { "Waiting" }
             else if f[5].starts_with("T") { "Stopped" } else { f[5].clone() }
-        let name = ""
         let threads = if cols == 9 { uint(f[7]) } else { 0 }
-        if std.os.target() is .MacOs {
-            let scratch: [u8; 128] = [0; 128]
-            let counts: [u64; 1] = [0]
-            let got = Mach.name(pid.to_u32(), mut scratch[..], mut counts[..])
-            threads = counts[0]
-            if got > 0 { name = std.text.from_utf8_slice(scratch[0..got.to_u64()]) ?? "" }
-        }
         let cmd = f[cols - 1]
-        if name.is_empty() { name = process_name(cmd) }
+        let name = process_name(cmd)
         procs.push(Proc { pid, parent: uint(f[1]), cpu: (cpu * 10.0 + 0.5).to_u64(), rss: uint(f[3]) * 1024,
             user: f[4].clone(), command: cmd.clone(), program: move name, status, elapsed: f[6].clone(), threads })
     }
     procs
+}
+
+priv fn mac_username(mut users: Map<u64, str>, uid: u64) -> str needs { Mach } {
+    if users.get_view(uid) is .Some(name) { return name.to_owned() }
+    let scratch: [u8; 256] = [0; 256]
+    let got = Mach.username(uid.to_u32(), mut scratch[..])
+    let name = if got > 0 { std.text.from_utf8_lossy(scratch[0..got.to_u64()]) } else { "$uid" }
+    users.insert(uid, name.clone())
+    name
+}
+
+priv fn elapsed_time(secs: u64) -> str {
+    let days = secs / 86400
+    let h = secs / 3600 % 24
+    let m = secs / 60 % 60
+    let s = secs % 60
+    if days > 0 { "$days-${two(h)}:${two(m)}:${two(s)}" }
+    else { "${two(h)}:${two(m)}:${two(s)}" }
+}
+
+priv fn process_cpu(runtime: u64, previous: u64, elapsed: u64, fallback: u64) -> u64 {
+    if elapsed == 0 || runtime == 0 || previous == 0 || runtime < previous { return fallback }
+    std.num.min(99999, ((runtime - previous).to_f64() * 1000.0 / elapsed.to_f64() + 0.5).to_u64())
+}
+
+priv fn mac_native_procs(mut host: Collector, prior: Sample, now: u64) -> Option<Vec<Proc>> needs { Mach } {
+    if host.process_buf.is_empty() { host.process_buf.resize(65536, 0) }
+    if host.args_buf.is_empty() { host.args_buf.resize(262144, 0) }
+    let got: i32 = -2
+    while got == -2 {
+        let n = host.process_buf.len()
+        got = Mach.processes(mut host.process_buf.slice_mut(0, n))
+        if got == -2 {
+            if n >= 4194304 { return .None }
+            host.process_buf.resize(n * 2, 0)
+        }
+    }
+    if got <= 0 { return .None }
+    let previous = Map.new<u64, u64>()
+    for i in 0..prior.processes.len() { previous.insert(prior.processes[i].pid, i) }
+    let text = std.text.from_utf8_lossy(host.process_buf.view_range(0, got.to_u64()))
+    let procs: Vec<Proc> = Vec.with_capacity(prior.processes.len())
+    let elapsed = sub(now, prior.time)
+    let scratch: [u8; 4096] = [0; 4096]
+    for line in text.lines() {
+        let f = fields(line, 11)
+        if f.len() != 11 { continue }
+        let pid = uint(f[0])
+        let born = uint(f[7])
+        let runtime = uint(f[8])
+        let old = previous.lookup(pid) ?? prior.processes.len()
+        let known = old < prior.processes.len() && prior.processes[old].born == born && born != 0
+        let cpu = if known { process_cpu(runtime, prior.processes[old].runtime, elapsed, uint(f[2])) } else { uint(f[2]) }
+        let status = match uint(f[5]) {
+            2 => "Running"
+            3 => "Sleeping"
+            4 => "Stopped"
+            5 => "Zombie"
+            _ => "Waiting"
+        }
+        let command_at = now
+        let cmd = ""
+        if known && prior.processes[old].program == f[10] && sub(now, prior.processes[old].command_at) < 30000000000 {
+            cmd = prior.processes[old].command.clone()
+            command_at = prior.processes[old].command_at
+        } else {
+            let n = host.args_buf.len()
+            let len = Mach.command_line(pid.to_u32(), mut scratch[..], mut host.args_buf.slice_mut(0, n))
+            if len > 0 { cmd = std.text.from_utf8_lossy(scratch[..len.to_u64()]) }
+            if cmd.is_empty() { cmd = f[10].clone() }
+        }
+        let user = mac_username(mut host.users, uint(f[4]))
+        procs.push(Proc { pid, born, runtime, command_at, parent: uint(f[1]), cpu, rss: uint(f[3]),
+            user: move user, command: move cmd, program: f[10].clone(), status, elapsed: elapsed_time(uint(f[9])), threads: uint(f[6]) })
+    }
+    .Some(move procs)
 }
 
 priv fn decimal(n: u64, decimals: u64) -> str {
@@ -295,9 +383,12 @@ priv fn decimal(n: u64, decimals: u64) -> str {
     else { "${n / 100}.${n / 10 % 10}${n % 10}" }
 }
 
-priv fn cpu_name() -> str needs { std.sys.Fs, std.sys.Process } {
+priv fn cpu_name() -> str needs { Mach, std.sys.Fs } {
     if std.os.target() is .MacOs {
-        let name = command("/usr/sbin/sysctl", ["-n", "machdep.cpu.brand_string"]).trim()
+        let scratch: [u8; 256] = [0; 256]
+        let got = Mach.cpu_name(mut scratch[..])
+        if got <= 0 { return "CPU" }
+        let name = std.text.from_utf8_lossy(scratch[0..got.to_u64()])
         if name.starts_with("Apple ") { return name[6..name.len()].clone() }
         return name
     }
@@ -310,21 +401,51 @@ priv fn cpu_name() -> str needs { std.sys.Fs, std.sys.Process } {
     "CPU"
 }
 
-priv fn battery() -> str needs { std.sys.Process } {
+priv fn battery() -> str needs { Mach } {
     if !(std.os.target() is .MacOs) { return "" }
-    for line in command("/usr/bin/pmset", ["-g", "batt"]).lines() {
-        if !line.contains("Battery-") { continue }
-        let end = line.find("%") ?? line.len()
-        if end == line.len() { continue }
-        let start = end
-        while start > 0 && line.byte(start - 1) >= 48 && line.byte(start - 1) <= 57 { start -= 1 }
-        let value = uint(line[start..end])
-        let mode = if line.contains("discharging") { "▼" } else if line.contains("charging;") { "▲" } else { "=" }
-        let remaining = ""
-        for s in fields(line, 0) { if s.contains(":") && s.len() <= 5 { remaining = s.clone(); break } }
-        return "BAT$mode $value%${if remaining.is_empty() { "" } else { " $remaining" }}"
+    let data: [u64; 3] = [0; 3]
+    if Mach.battery(mut data[..]) != 1 { return "" }
+    let mode = if data[1] == 2 { "▼" } else if data[1] == 1 { "▲" } else { "=" }
+    let minutes = sub(data[2], 1)
+    let remaining = if data[2] == 0 { "" } else { " ${minutes / 60}:${two(minutes % 60)}" }
+    "BAT$mode ${data[0]}%$remaining"
+}
+
+priv fn mac_network() -> Vec<Net> needs { Mach, std.sys.Process } {
+    let scratch: [u8; 16384] = [0; 16384]
+    let got = Mach.network(mut scratch[..])
+    if got <= 0 { return mac_net(command("/usr/sbin/netstat", ["-ibn"])) }
+    let text = std.text.from_utf8_lossy(scratch[0..got.to_u64()])
+    let nets: Vec<Net> = []
+    for line in text.lines() {
+        let f = fields(line, 0)
+        if f.len() != 4 { continue }
+        let address = if f[3] == "-" { "" } else { f[3].clone() }
+        nets.push(Net { name: f[0].clone(), rx: uint(f[1]), tx: uint(f[2]), address })
     }
-    ""
+    nets
+}
+
+priv fn filesystems() -> Vec<Disk> needs { Mach, std.sys.Process } {
+    let seen = if std.os.target() is .Linux {
+        parse_disks(command("/bin/df", ["-kP", "-l", "-x", "tmpfs", "-x", "devtmpfs"]))
+    } else {
+        let scratch: [u8; 32768] = [0; 32768]
+        let got = Mach.filesystems(mut scratch[..])
+        if got > 0 { parse_disks(std.text.from_utf8_lossy(scratch[0..got.to_u64()])) }
+        else { parse_disks(command("/bin/df", ["-kP", "-l"])) }
+    }
+    let primary = "/"
+    if std.os.target() is .MacOs {
+        for d in seen { if d.path == "/System/Volumes/Data" { primary = d.path.clone(); break } }
+    }
+    let disks: Vec<Disk> = []
+    for d in seen { if d.path == primary { disks.push(d.clone()); break } }
+    for d in seen {
+        if d.path != "/" && d.path != primary && !d.path.starts_with("/dev") &&
+            d.path != "/etc/hosts" && d.path != "/etc/hostname" && d.path != "/etc/resolv.conf" { disks.push(d.clone()) }
+    }
+    disks
 }
 
 priv fn rate(current: u64, old: u64, nanos: u64) -> Option<u64> {
@@ -366,8 +487,18 @@ priv fn update_rates(mut next: Sample, previous: Sample) {
     }
 }
 
-priv fn sample(now: u64, previous: Sample, collect_processes: bool) -> Sample needs { Mach, std.sys.Process, std.sys.Fs } {
+priv fn profile_stage(on: bool, stage: str, since: u64) -> u64 needs { std.sys.Stdio } {
+    if !on { return 0 }
+    let now = std.perf.now_ns()
+    std.sys.Stdio.eprintln("btop-profile $stage ${sub(now, since) / 1000}")
+    now
+}
+
+priv fn sample(mut host: Collector, now: u64, previous: Sample, collect_processes: bool,
+    collect_temp: bool, collect_io: bool, profile: bool) -> Sample
+    needs { Mach, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let next = Sample { time: now }
+    let phase = if profile { std.perf.now_ns() } else { 0 }
     if std.os.target() is .Linux {
         linux_cpu(proc_text("/proc/stat"), mut next)
         let uptime = proc_text("/proc/uptime")
@@ -375,10 +506,11 @@ priv fn sample(now: u64, previous: Sample, collect_processes: bool) -> Sample ne
         next.uptime = uint(uptime[0..dot])
         next.mem = linux_memory(proc_text("/proc/meminfo"))
         next.nets = linux_net(proc_text("/proc/net/dev"))
-        let disks = parse_disks(command("/bin/df", ["-kP", "-l", "-x", "tmpfs", "-x", "devtmpfs"]))
-        for d in disks { if d.path == "/" { next.disks.push(d.clone()) } }
-        for d in disks { if d.path != "/" && d.path != "/etc/hosts" && d.path != "/etc/hostname" && d.path != "/etc/resolv.conf" { next.disks.push(d.clone()) } }
-        next.disk_io = disk_counters(proc_text("/proc/diskstats"), true)
+        phase = profile_stage(profile, "procfs", phase)
+        if collect_io {
+            next.disk_io = disk_counters(proc_text("/proc/diskstats"), true)
+            next.disk_time = now
+        }
     } else {
         let raw: [u64; 526] = [0; 526]
         let flags = Mach.stats(mut raw[..])
@@ -399,29 +531,60 @@ priv fn sample(now: u64, previous: Sample, collect_processes: bool) -> Sample ne
         for i in 0..raw[11] {
             next.cores.push(Core { id: i, ticks: Cpu { total: raw[14 + i * 2], idle: raw[15 + i * 2] } })
         }
-        next.nets = mac_net(command("/usr/sbin/netstat", ["-ibn"]))
-        let mountpoint = if (std.sys.Fs.exists("/System/Volumes/Data") ?? false) { "/System/Volumes/Data" } else { "/" }
-        next.disks = parse_disks(command("/bin/df", ["-kP", mountpoint.clone()]))
-        for d in parse_disks(command("/bin/df", ["-kP", "-l"])) {
-            if d.path != "/" && d.path != mountpoint && !d.path.starts_with("/dev") { next.disks.push(d.clone()) }
+        phase = profile_stage(profile, "mach", phase)
+        next.nets = mac_network()
+        phase = profile_stage(profile, "network", phase)
+        next.temp = if collect_temp { previous.temp } else { 0 }
+        // Temperature discovery is much slower than the core counters and
+        // does not need to run before the user can see or use the dashboard.
+        if host.started && collect_temp && now >= host.temperature_due {
+            next.temp = std.num.max(0i32, Mach.temp()).to_u64()
+            host.temperature_due = std.perf.now_ns() + 5000000000
         }
-        next.temp = std.num.max(0i32, Mach.temp()).to_u64()
-        let io: [u8; 8192] = [0; 8192]
-        let got = Mach.disk_io(mut io[..])
-        if got > 0 {
-            let text = std.text.from_utf8_slice(io[0..got.to_u64()]) ?? ""
-            next.disk_io = disk_counters(text, false)
+        phase = profile_stage(profile, "temperature", phase)
+        if collect_io && (now >= host.disk_due || previous.disk_time == 0) {
+            let io: [u8; 8192] = [0; 8192]
+            let got = Mach.disk_io(mut io[..])
+            if got > 0 {
+                let text = std.text.from_utf8_slice(io[0..got.to_u64()]) ?? ""
+                next.disk_io = disk_counters(text, false)
+            }
+            next.disk_time = now
+            host.disk_due = now + 500000000
+        } else if collect_io {
+            // Keep disk activity steady between IOKit samples; the model
+            // uses disk_time rather than the UI refresh interval for rates.
+            for key in previous.disk_io.keys_view() {
+                if previous.disk_io.lookup(key) is .Some(value) { next.disk_io.insert(key.clone(), value) }
+            }
+            next.disk_time = previous.disk_time
         }
     }
+    phase = profile_stage(profile, "disk-io", phase)
+    if now >= host.filesystem_due {
+        next.disks = filesystems()
+        host.filesystem_due = now + 1000000000
+    } else {
+        for d in previous.disks { next.disks.push(d.clone()) }
+    }
+    phase = profile_stage(profile, "filesystems", phase)
     let load: [f64; 3] = [0.0; 3]
     if Mach.load(mut load[..]) == 3 {
         next.load = "${decimal((load[0] * 100.0 + 0.5).to_u64(), 2)}  ${decimal((load[1] * 100.0 + 0.5).to_u64(), 2)}  ${decimal((load[2] * 100.0 + 0.5).to_u64(), 2)}"
     }
     if collect_processes {
-        let fmt = if std.os.target() is .Linux { "pid=,ppid=,pcpu=,rss=,user=,state=,etime=,nlwp=,args=" }
-            else { "pid=,ppid=,pcpu=,rss=,user=,state=,etime=,args=" }
-        next.processes = live_processes(command("/bin/ps", ["-ww", "-axo", fmt.clone()]))
+        let native: Option<Vec<Proc>> = if std.os.target() is .MacOs { mac_native_procs(mut host, previous, now) } else { .None }
+        phase = profile_stage(profile, "native-processes", phase)
+        if native is .Some(procs) { next.processes = move procs }
+        else {
+            let fmt = if std.os.target() is .Linux { "pid=,ppid=,pcpu=,rss=,user=,state=,etime=,nlwp=,args=" }
+                else { "pid=,ppid=,pcpu=,rss=,user=,state=,etime=,args=" }
+            next.processes = live_processes(command("/bin/ps", ["-ww", "-axo", fmt.clone()]))
+            phase = profile_stage(profile, "ps-fallback", phase)
+        }
     }
+    host.started = true
     update_rates(mut next, previous)
+    let _ = profile_stage(profile, "rates", phase)
     next
 }

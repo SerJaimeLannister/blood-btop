@@ -139,6 +139,18 @@ with tempfile.TemporaryDirectory() as cfg:
     filtered = cli("--once", "--filter", str(os.getpid()))
     assert filtered.returncode == 0
     assert re.search(rf"^{os.getpid()}\s", filtered.stdout, re.M)
+    # The native argv collector must not continue on into the environment.
+    with subprocess.Popen(
+        ["/bin/sleep", "30"], env=dict(env, BTOP_ARG_TEST="sentinel-not-an-argument"),
+    ) as child:
+        try:
+            result = cli("--once", "--filter", str(child.pid))
+            assert result.returncode == 0, result.stderr
+            row = re.search(rf"^{child.pid}\s.*$", result.stdout, re.M)
+            assert row and re.search(r"sleep\s+30", row.group()), result.stdout
+            assert "sentinel-not-an-argument" not in result.stdout
+        finally:
+            child.terminate()
     interactive()
     interactive("--tty")
     interactive("--low-color")

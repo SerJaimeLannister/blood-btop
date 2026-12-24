@@ -28,7 +28,7 @@ priv fn summary(app: App, os: str) -> str {
     for i in 0..std.num.min(app.entries.len(), 10) {
         let e = app.entries[i]
         let p = app.data.processes[e.index]
-        let line = "${visual("${p.pid}", 8, true)}${visual(decimal(p.cpu, 1), 7, true)}${visual(units(p.rss, false), 11, true)}${visual(p.user, 13, true)}${p.command}"
+        let line = "${visual("${p.pid}", 8, true)}${visual(decimal(p.cpu, 1), 7, true)}${visual(units(p.rss, false), 11, true)}${visual(p.user, 12, true)} ${p.command}"
         out.push("${visual(line, 160, false)}\n")
     }
     out

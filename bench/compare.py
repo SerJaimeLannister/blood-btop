@@ -150,7 +150,10 @@ def quantiles(values):
 
 
 def benchmark(args):
-    binaries = {"Blood": str(args.port.resolve()), "Upstream": str(args.upstream.resolve())}
+    binaries = {"Blood": str(args.port.resolve())}
+    if args.before:
+        binaries["Before"] = str(args.before.resolve())
+    binaries["Upstream"] = str(args.upstream.resolve())
     identity = {name: {
         "version": SGR.sub(b"", subprocess.check_output([path, "--version"])).decode().strip(),
         "executable_bytes": Path(path).stat().st_size,
@@ -170,8 +173,8 @@ def benchmark(args):
             data = {name: [] for name in binaries}
             for i in range(warmups + runs):
                 order = list(binaries)
-                if i % 2:
-                    order.reverse()
+                offset = i % len(order)
+                order = order[offset:] + order[:offset]
                 for name in order:
                     trial = measure(binaries[name], configs[name], interval, seconds)
                     if i >= warmups:
@@ -187,20 +190,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True, type=Path)
     parser.add_argument("--upstream", required=True, type=Path)
+    parser.add_argument("--before", type=Path, help="Also measure a previous Blood executable")
     parser.add_argument("--runs", type=int, default=30)
     parser.add_argument("--warmups", type=int, default=5)
     parser.add_argument("--idle-runs", type=int, default=5)
     parser.add_argument("--idle-seconds", type=float, default=8)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    if args.port.resolve() == args.upstream.resolve():
-        parser.error("--port and --upstream must be different executables")
+    paths = [path.resolve() for path in (args.port, args.upstream, args.before) if path is not None]
+    if len(set(paths)) != len(paths):
+        parser.error("each comparison entry must use a different executable")
     if min(args.runs, args.idle_runs, args.idle_seconds) <= 0 or args.warmups < 0:
         parser.error("run counts and idle duration must be positive; warmups cannot be negative")
     results = benchmark(args)
     for title, data in results["samples"].items():
         print(f"\n{title} (median / p95)")
-        print("| Metric | Blood | Upstream |\n| --- | ---: | ---: |")
+        print(f"| Metric | {' | '.join(data)} |\n| --- | {' | '.join(['---:'] * len(data))} |")
         metrics = ("startup_ms", "help_ms", "peak_rss_mib") if title == "Startup and Help" else ("session_cpu_ms", "peak_rss_mib", "pty_kib")
         for metric in metrics:
             scores = []

@@ -8,8 +8,6 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
-#include <string.h>
-#include <libproc.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -29,12 +27,9 @@ int32_t bt_disk_counters(unsigned char *out, size_t len) {
         IORegistryEntryGetParentEntry(drive, kIOServicePlane, &volume);
         IOObjectRelease(drive);
         if (!volume) continue;
-        CFMutableDictionaryRef props = NULL;
-        IORegistryEntryCreateCFProperties(volume, &props, kCFAllocatorDefault, 0);
+        CFTypeRef stats = IORegistryEntryCreateCFProperty(volume, CFSTR("Statistics"), kCFAllocatorDefault, 0);
+        CFTypeRef name = stats ? IORegistryEntryCreateCFProperty(volume, CFSTR("BSD Name"), kCFAllocatorDefault, 0) : NULL;
         IOObjectRelease(volume);
-        if (!props) continue;
-        CFTypeRef name = CFDictionaryGetValue(props, CFSTR("BSD Name"));
-        CFTypeRef stats = CFDictionaryGetValue(props, CFSTR("Statistics"));
         if (name && CFGetTypeID(name) == CFStringGetTypeID() &&
             stats && CFGetTypeID(stats) == CFDictionaryGetTypeID()) {
             char bsd[32];
@@ -47,13 +42,15 @@ int32_t bt_disk_counters(unsigned char *out, size_t len) {
                 CFStringGetCString(name, bsd, sizeof(bsd), kCFStringEncodingASCII)) {
                 int size = snprintf((char *)out + n, len - n, "%s %" PRId64 " %" PRId64 "\n", bsd, read, written);
                 if (size < 0 || (size_t)size >= len - n) {
-                    CFRelease(props);
+                    CFRelease(name);
+                    CFRelease(stats);
                     break;
                 }
                 n += (size_t)size;
             }
         }
-        CFRelease(props);
+        if (name) CFRelease(name);
+        if (stats) CFRelease(stats);
     }
     IOObjectRelease(iter);
     return (int32_t)n;
@@ -71,24 +68,6 @@ int32_t bt_load_average(double *out, size_t len) {
 #else
     (void)out;
     (void)len;
-    return 0;
-#endif
-}
-
-int32_t bt_proc_name(uint32_t pid, unsigned char *buf, size_t len, uint64_t *num, size_t count) {
-#ifdef __APPLE__
-    if (len == 0 || len > UINT32_MAX) return 0;
-    struct proc_taskinfo task;
-    if (count > 0 && proc_pidinfo((int)pid, PROC_PIDTASKINFO, 0, &task, sizeof(task)) == sizeof(task))
-        num[0] = (uint64_t)task.pti_threadnum;
-    if (proc_name((int)pid, buf, (uint32_t)len) <= 0) return 0;
-    return (int32_t)strnlen((const char *)buf, len);
-#else
-    (void)pid;
-    (void)buf;
-    (void)len;
-    (void)num;
-    (void)count;
     return 0;
 #endif
 }

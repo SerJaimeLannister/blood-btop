@@ -6,8 +6,9 @@ Package {
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["bt_mach_stats", "bt_load_average", "bt_cpu_temperature", "bt_proc_name", "bt_disk_counters"]
-        common: Link { c_sources: ["platform/mach_stats.c"] }
+        symbols: ["bt_mach_stats", "bt_load_average", "bt_cpu_temperature", "bt_disk_counters",
+            "bt_processes", "bt_command", "bt_username", "bt_cpu_name", "bt_network", "bt_filesystems", "bt_battery"]
+        common: Link { c_sources: ["platform/mach_stats.c", "platform/macos_snapshot.c"] }
         macos: Link { frameworks: ["IOKit", "CoreFoundation"] }
     } }
 }
